@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AppSettings,
   BlockInspectInfo,
   DiscoveredWorld,
+  DiscoveryBundle,
   OpenWorldResponse,
   RenderedRegionTile,
   RenderSettings,
@@ -19,19 +21,14 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
 }
 
-// Procedural browser-mode fallback so UI preview also works seamlessly outside Tauri!
-function generateBrowserMockTile(
+// Fast direct Uint8ClampedArray generator for browser-preview mode (zero PNG encode/decode!)
+function generateBrowserMockRgba(
   regionDir: string,
   rx: number,
   rz: number,
   settings: RenderSettings,
-): RenderedRegionTile {
-  const canvas = document.createElement("canvas");
-  canvas.width = 512;
-  canvas.height = 512;
-  const ctx = canvas.getContext("2d")!;
-  const img = ctx.createImageData(512, 512);
-  const data = img.data;
+): Uint8ClampedArray {
+  const data = new Uint8ClampedArray(512 * 512 * 4);
   const isNether = regionDir.includes("DIM-1");
   const isEnd = regionDir.includes("DIM1");
 
@@ -185,16 +182,11 @@ function generateBrowserMockTile(
       data[idx + 3] = 255;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  return {
-    regionX: rx,
-    regionZ: rz,
-    imageDataUrl: canvas.toDataURL("image/png"),
-    nonEmptyChunks: 256,
-  };
+  return data;
 }
 
 const BROWSER_STORAGE_KEY = "waystone-browser-demo-atlas";
+const BROWSER_SETTINGS_KEY = "waystone-browser-settings";
 
 function getBrowserDemoPayload(): OpenWorldResponse {
   const now = new Date().toISOString();
@@ -392,11 +384,44 @@ function getBrowserDemoPayload(): OpenWorldResponse {
 }
 
 export const mapperApi = {
+  async getAppSettings(): Promise<AppSettings> {
+    if (!isTauriRuntime()) {
+      const raw = localStorage.getItem(BROWSER_SETTINGS_KEY);
+      return raw ? (JSON.parse(raw) as AppSettings) : { customSearchPaths: [] };
+    }
+    return invoke<AppSettings>("get_app_settings");
+  },
+
   async listDiscoveredWorlds(): Promise<DiscoveredWorld[]> {
     if (!isTauriRuntime()) {
       return [];
     }
     return invoke<DiscoveredWorld[]>("list_discovered_worlds");
+  },
+
+  async addSearchPath(path: string): Promise<DiscoveryBundle> {
+    if (!isTauriRuntime()) {
+      const current = await this.getAppSettings();
+      const customSearchPaths = Array.from(
+        new Set([...current.customSearchPaths, path]),
+      );
+      const settings = { customSearchPaths };
+      localStorage.setItem(BROWSER_SETTINGS_KEY, JSON.stringify(settings));
+      return { settings, worlds: [] };
+    }
+    return invoke<DiscoveryBundle>("add_search_path", { path });
+  },
+
+  async removeSearchPath(path: string): Promise<DiscoveryBundle> {
+    if (!isTauriRuntime()) {
+      const current = await this.getAppSettings();
+      const settings = {
+        customSearchPaths: current.customSearchPaths.filter((p) => p !== path),
+      };
+      localStorage.setItem(BROWSER_SETTINGS_KEY, JSON.stringify(settings));
+      return { settings, worlds: [] };
+    }
+    return invoke<DiscoveryBundle>("remove_search_path", { path });
   },
 
   async pickWorldDirectory(): Promise<string | null> {
@@ -407,6 +432,18 @@ export const mapperApi = {
       directory: true,
       multiple: false,
       title: "Select Minecraft Java Edition World Folder",
+    });
+    return typeof selected === "string" ? selected : null;
+  },
+
+  async pickSearchDirectory(): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return null;
+    }
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "Add Saves, Modpack Instances, or Launcher Folder",
     });
     return typeof selected === "string" ? selected : null;
   },
@@ -425,6 +462,38 @@ export const mapperApi = {
     return invoke<OpenWorldResponse>("create_and_open_demo_world");
   },
 
+  setRenderGeneration(generation: number): void {
+    if (!isTauriRuntime()) return;
+    void invoke("set_render_generation", { generation });
+  },
+
+  async renderRegionRgba(
+    regionDir: string,
+    regionX: number,
+    regionZ: number,
+    settings: RenderSettings,
+    generation: number,
+  ): Promise<Uint8ClampedArray> {
+    if (!isTauriRuntime()) {
+      return generateBrowserMockRgba(regionDir, regionX, regionZ, settings);
+    }
+    const raw = await invoke<ArrayBuffer | Uint8Array>("render_region_rgba", {
+      regionDir,
+      regionX,
+      regionZ,
+      settings,
+      generation,
+    });
+    if (raw instanceof ArrayBuffer) {
+      return new Uint8ClampedArray(raw);
+    }
+    if (ArrayBuffer.isView(raw)) {
+      return new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+    // Fallback if serialized as number[]
+    return new Uint8ClampedArray(raw as unknown as ArrayLike<number>);
+  },
+
   async renderRegionTile(
     regionDir: string,
     regionX: number,
@@ -432,7 +501,26 @@ export const mapperApi = {
     settings: RenderSettings,
   ): Promise<RenderedRegionTile> {
     if (!isTauriRuntime()) {
-      return generateBrowserMockTile(regionDir, regionX, regionZ, settings);
+      const rgba = generateBrowserMockRgba(regionDir, regionX, regionZ, settings);
+      const canvas = document.createElement("canvas");
+      canvas.width = 512;
+      canvas.height = 512;
+      const ctx = canvas.getContext("2d")!;
+      ctx.putImageData(
+        new ImageData(
+          new Uint8ClampedArray(rgba.buffer as ArrayBuffer),
+          512,
+          512,
+        ),
+        0,
+        0,
+      );
+      return {
+        regionX,
+        regionZ,
+        imageDataUrl: canvas.toDataURL("image/png"),
+        nonEmptyChunks: 256,
+      };
     }
     return invoke<RenderedRegionTile>("render_region_tile", {
       regionDir,
@@ -461,7 +549,7 @@ export const mapperApi = {
       const inBounds = Math.abs(worldX) <= 256 && Math.abs(worldZ) <= 256;
       return {
         x: worldX,
-        y: inBounds ? 70 : null,
+        y: inBounds ? Math.min(70, settings.maxY) : null,
         z: worldZ,
         chunkX,
         chunkZ,

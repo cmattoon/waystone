@@ -38,6 +38,15 @@ export interface DiscoveredWorld {
   sourceLabel: string;
 }
 
+export interface AppSettings {
+  customSearchPaths: string[];
+}
+
+export interface DiscoveryBundle {
+  settings: AppSettings;
+  worlds: DiscoveredWorld[];
+}
+
 export interface RenderSettings {
   maxY: number;
   caveMode: boolean;

@@ -1,29 +1,41 @@
 import React, { useState } from "react";
-import { FolderOpen, Globe, Sparkles, X } from "lucide-react";
+import { FolderOpen, FolderPlus, Globe, Sparkles, Trash2, X } from "lucide-react";
 import type { DiscoveredWorld } from "../types";
 
 interface WorldPickerModalProps {
   discoveredWorlds: DiscoveredWorld[];
+  customSearchPaths: string[];
   hasActiveWorld: boolean;
   loading: boolean;
   error: string | null;
   onSelectWorldPath: (path: string) => void;
   onBrowseFolder: () => void;
+  onBrowseSearchFolder: () => void;
+  onAddSearchPath: (path: string) => void;
+  onRemoveSearchPath: (path: string) => void;
   onOpenDemoWorld: () => void;
   onClose: () => void;
 }
 
 export const WorldPickerModal: React.FC<WorldPickerModalProps> = ({
   discoveredWorlds,
+  customSearchPaths,
   hasActiveWorld,
   loading,
   error,
   onSelectWorldPath,
   onBrowseFolder,
+  onBrowseSearchFolder,
+  onAddSearchPath,
+  onRemoveSearchPath,
   onOpenDemoWorld,
   onClose,
 }) => {
   const [manualPath, setManualPath] = useState("");
+  const [searchFolderInput, setSearchFolderInput] = useState("");
+  const [showManageFolders, setShowManageFolders] = useState(
+    customSearchPaths.length > 0,
+  );
 
   const formatDate = (ms: number | null) => {
     if (!ms || ms <= 0) return "";
@@ -45,9 +57,8 @@ export const WorldPickerModal: React.FC<WorldPickerModalProps> = ({
           <div>
             <h2>Waystone — Minecraft World Atlas</h2>
             <p>
-              Open any Java Edition save (1.2 through 1.21+ &amp; 26.x) to explore
-              terrain, slice caves, and record landmarks, Markdown notes, routes &amp;
-              linked portals.
+              Open any Java Edition save (1.2 through 1.21+ &amp; 26.x) from
+              Minecraft, CurseForge, Prism, Modrinth, or custom folders.
             </p>
           </div>
           {hasActiveWorld && (
@@ -72,7 +83,7 @@ export const WorldPickerModal: React.FC<WorldPickerModalProps> = ({
             onClick={onBrowseFolder}
           >
             <FolderOpen size={17} />
-            <span>Browse World Folder…</span>
+            <span>Open Single World…</span>
           </button>
 
           <button
@@ -97,7 +108,7 @@ export const WorldPickerModal: React.FC<WorldPickerModalProps> = ({
         >
           <input
             type="text"
-            placeholder="Or paste world folder path (e.g. ~/Library/Application Support/minecraft/saves/MyWorld)"
+            placeholder="Paste a world path to open immediately (e.g. .../Instances/wtf/saves/New World)"
             value={manualPath}
             onChange={(e) => setManualPath(e.target.value)}
           />
@@ -106,9 +117,96 @@ export const WorldPickerModal: React.FC<WorldPickerModalProps> = ({
             className="btn-secondary"
             disabled={!manualPath.trim() || loading}
           >
-            Open Path
+            Open World
           </button>
         </form>
+
+        {/* Persistent Custom Save / Modpack Instance Search Folders */}
+        <div className="search-roots-panel">
+          <div className="search-roots-header">
+            <div className="search-roots-title">
+              <span>
+                Custom Save &amp; Modpack Folders ({customSearchPaths.length})
+              </span>
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => setShowManageFolders((v) => !v)}
+              >
+                {showManageFolders ? "Hide" : "Manage"}
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn-xs primary"
+              disabled={loading}
+              onClick={() => {
+                setShowManageFolders(true);
+                onBrowseSearchFolder();
+              }}
+              title="Add any CurseForge Instances folder, saves directory, or custom world folder"
+            >
+              <FolderPlus size={13} />
+              <span>Add Saves / Instances Folder…</span>
+            </button>
+          </div>
+
+          {showManageFolders && (
+            <div className="search-roots-body">
+              <form
+                className="manual-path-row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = searchFolderInput.trim();
+                  if (trimmed) {
+                    onAddSearchPath(trimmed);
+                    setSearchFolderInput("");
+                  }
+                }}
+              >
+                <input
+                  type="text"
+                  placeholder="Add folder to scan (e.g. ~/Documents/curseforge/minecraft/Instances or any saves dir)"
+                  value={searchFolderInput}
+                  onChange={(e) => setSearchFolderInput(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn-secondary"
+                  disabled={!searchFolderInput.trim() || loading}
+                >
+                  Add Folder
+                </button>
+              </form>
+
+              {customSearchPaths.length > 0 ? (
+                <div className="custom-roots-list">
+                  {customSearchPaths.map((rootPath) => (
+                    <div key={rootPath} className="custom-root-chip">
+                      <span className="custom-root-path" title={rootPath}>
+                        {rootPath}
+                      </span>
+                      <button
+                        type="button"
+                        className="root-remove-btn"
+                        title={`Remove ${rootPath} from watched folders`}
+                        onClick={() => onRemoveSearchPath(rootPath)}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="search-roots-hint">
+                  Default Minecraft, CurseForge, Prism, MultiMC, and Modrinth
+                  paths are scanned automatically. Add any extra drives or custom
+                  modpack folders above!
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         <div className="discovered-section">
           <div className="discovered-header">
@@ -119,10 +217,9 @@ export const WorldPickerModal: React.FC<WorldPickerModalProps> = ({
             <div className="empty-worlds-card">
               <Globe size={28} />
               <p>
-                Click <strong>Browse World Folder…</strong> to open any Minecraft
-                save directory, or launch the{" "}
-                <strong>Interactive Demo World</strong> to try Overworld, Nether,
-                End, Y-slicing, and portal links right away.
+                Click <strong>Open Single World…</strong> or{" "}
+                <strong>Add Saves / Instances Folder…</strong> to scan custom
+                locations, or launch the <strong>Interactive Demo World</strong>.
               </p>
             </div>
           ) : (

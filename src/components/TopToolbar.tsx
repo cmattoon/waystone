@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
   Compass,
@@ -40,7 +40,7 @@ interface TopToolbarProps {
   onOpenWorldPicker: () => void;
 }
 
-export const TopToolbar: React.FC<TopToolbarProps> = ({
+const TopToolbarInner: React.FC<TopToolbarProps> = ({
   world,
   activeDimension,
   onSelectDimension,
@@ -60,6 +60,59 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
 }) => {
   const [gotoInput, setGotoInput] = useState("");
   const [showLayerMenu, setShowLayerMenu] = useState(false);
+
+  // Instant 0ms slider feedback + ~30ms throttled render dispatch so dragging never queues backpressure
+  const [sliderY, setSliderY] = useState(settings.maxY);
+  const sliderTimerRef = useRef<number | null>(null);
+  const latestSliderRef = useRef<number>(settings.maxY);
+  const lastDispatchedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    setSliderY(settings.maxY);
+    latestSliderRef.current = settings.maxY;
+  }, [settings.maxY]);
+
+  useEffect(() => {
+    return () => {
+      if (sliderTimerRef.current !== null) {
+        window.clearTimeout(sliderTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSliderChange = (val: number) => {
+    setSliderY(val);
+    latestSliderRef.current = val;
+    const now = performance.now();
+    const elapsed = now - lastDispatchedAtRef.current;
+
+    if (elapsed >= 32) {
+      lastDispatchedAtRef.current = now;
+      if (sliderTimerRef.current !== null) {
+        window.clearTimeout(sliderTimerRef.current);
+        sliderTimerRef.current = null;
+      }
+      onChangeSettings((s) => (s.maxY === val ? s : { ...s, maxY: val }));
+    } else if (sliderTimerRef.current === null) {
+      sliderTimerRef.current = window.setTimeout(() => {
+        sliderTimerRef.current = null;
+        lastDispatchedAtRef.current = performance.now();
+        const latest = latestSliderRef.current;
+        onChangeSettings((s) =>
+          s.maxY === latest ? s : { ...s, maxY: latest },
+        );
+      }, 32 - elapsed);
+    }
+  };
+
+  const flushSliderNow = () => {
+    if (sliderTimerRef.current !== null) {
+      window.clearTimeout(sliderTimerRef.current);
+      sliderTimerRef.current = null;
+    }
+    const latest = latestSliderRef.current;
+    onChangeSettings((s) => (s.maxY === latest ? s : { ...s, maxY: latest }));
+  };
 
   const handleGotoSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -173,7 +226,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       <div className="toolbar-group">
         <div className="y-slicer-inline" title="Maximum Y Elevation Cutaway">
           <Layers size={14} className="muted-icon" />
-          <span className="y-label">Y ≤ {settings.maxY}</span>
+          <span className="y-label">Y ≤ {sliderY}</span>
           <input
             type="range"
             min={activeDimension.defaultMinY}
@@ -181,12 +234,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             step={1}
             value={Math.min(
               activeDimension.defaultMaxY,
-              Math.max(activeDimension.defaultMinY, settings.maxY),
+              Math.max(activeDimension.defaultMinY, sliderY),
             )}
-            onChange={(e) => {
-              const val = Number(e.target.value);
-              onChangeSettings((s) => ({ ...s, maxY: val }));
-            }}
+            onChange={(e) => handleSliderChange(Number(e.target.value))}
+            onMouseUp={flushSliderNow}
+            onKeyUp={flushSliderNow}
           />
           <button
             type="button"
@@ -368,3 +420,5 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
     </header>
   );
 };
+
+export const TopToolbar = React.memo(TopToolbarInner);
