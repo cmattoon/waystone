@@ -93,6 +93,26 @@ fn write_mca_file(path: &Path, chunks: Vec<(usize, usize, NbtTag)>) -> Result<()
     fs::write(path, full).map_err(|e| format!("Failed writing {}: {e}", path.display()))
 }
 
+fn build_demo_structures_compound(entries: &[(&str, i32, i32, i32)]) -> NbtTag {
+    let mut starts = HashMap::new();
+    for &(id, x, y, z) in entries {
+        let mut child = HashMap::new();
+        child.insert(
+            "BB".to_string(),
+            NbtTag::IntArray(vec![x - 2, y, z - 2, x + 2, y + 4, z + 2]),
+        );
+        let mut start = HashMap::new();
+        start.insert("id".to_string(), NbtTag::String(id.to_string()));
+        start.insert("ChunkX".to_string(), NbtTag::Int(x.div_euclid(16)));
+        start.insert("ChunkZ".to_string(), NbtTag::Int(z.div_euclid(16)));
+        start.insert("Children".to_string(), NbtTag::List(vec![NbtTag::Compound(child)]));
+        starts.insert(id.to_string(), NbtTag::Compound(start));
+    }
+    let mut structures = HashMap::new();
+    structures.insert("starts".to_string(), NbtTag::Compound(starts));
+    NbtTag::Compound(structures)
+}
+
 fn terrain_height(wx: i32, wz: i32) -> i32 {
     let fx = wx as f64 * 0.022;
     let fz = wz as f64 * 0.022;
@@ -132,6 +152,24 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
     let mut wgs_tag = HashMap::new();
     wgs_tag.insert("seed".to_string(), NbtTag::Long(867530942026));
 
+    let mut player_tag = HashMap::new();
+    player_tag.insert(
+        "Pos".to_string(),
+        NbtTag::List(vec![
+            NbtTag::Double(52.5),
+            NbtTag::Double(78.0),
+            NbtTag::Double(-18.5),
+        ]),
+    );
+    player_tag.insert(
+        "Rotation".to_string(),
+        NbtTag::List(vec![NbtTag::Float(-145.0), NbtTag::Float(0.0)]),
+    );
+    player_tag.insert(
+        "Dimension".to_string(),
+        NbtTag::String("minecraft:overworld".to_string()),
+    );
+
     let mut data_tag = HashMap::new();
     data_tag.insert(
         "LevelName".to_string(),
@@ -140,6 +178,7 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
     data_tag.insert("DataVersion".to_string(), NbtTag::Int(4189));
     data_tag.insert("Version".to_string(), NbtTag::Compound(version_tag));
     data_tag.insert("WorldGenSettings".to_string(), NbtTag::Compound(wgs_tag));
+    data_tag.insert("Player".to_string(), NbtTag::Compound(player_tag));
     data_tag.insert("SpawnX".to_string(), NbtTag::Int(16));
     data_tag.insert("SpawnY".to_string(), NbtTag::Int(72));
     data_tag.insert("SpawnZ".to_string(), NbtTag::Int(16));
@@ -268,16 +307,58 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                     }
                 }
 
+                let gcx = rx * 32 + cx as i32;
+                let gcz = rz * 32 + cz as i32;
                 let mut chunk = HashMap::new();
                 chunk.insert("DataVersion".to_string(), NbtTag::Int(4189));
                 chunk.insert(
                     "Status".to_string(),
                     NbtTag::String("minecraft:full".to_string()),
                 );
-                chunk.insert("xPos".to_string(), NbtTag::Int(rx * 32 + cx as i32));
+                chunk.insert("xPos".to_string(), NbtTag::Int(gcx));
                 chunk.insert("yPos".to_string(), NbtTag::Int(1));
-                chunk.insert("zPos".to_string(), NbtTag::Int(rz * 32 + cz as i32));
+                chunk.insert("zPos".to_string(), NbtTag::Int(gcz));
                 chunk.insert("sections".to_string(), NbtTag::List(sec_tags));
+
+                let demo_struct = match (gcx, gcz) {
+                    (1, 1) => Some(("minecraft:village_plains", 18, 72, 18)),
+                    (-6, 5) => Some(("minecraft:shipwreck", -92, 58, 84)),
+                    (-4, 2) => Some(("minecraft:buried_treasure", -58, 63, 36)),
+                    (6, -5) => Some(("minecraft:pillager_outpost", 102, 98, -76)),
+                    (-8, -5) => Some(("minecraft:desert_pyramid", -122, 68, -74)),
+                    (3, 5) => Some(("minecraft:ruined_portal", 54, 70, 86)),
+                    (2, 2) => Some(("minecraft:ancient_city", 34, 26, 34)),
+                    _ => None,
+                };
+                if let Some((sid, sx, sy, sz)) = demo_struct {
+                    chunk.insert(
+                        "structures".to_string(),
+                        build_demo_structures_compound(&[(sid, sx, sy, sz)]),
+                    );
+                }
+                if (gcx, gcz) == (-2, -3) {
+                    let mut spawner = HashMap::new();
+                    spawner.insert(
+                        "id".to_string(),
+                        NbtTag::String("minecraft:mob_spawner".to_string()),
+                    );
+                    spawner.insert("x".to_string(), NbtTag::Int(-26));
+                    spawner.insert("y".to_string(), NbtTag::Int(42));
+                    spawner.insert("z".to_string(), NbtTag::Int(-42));
+                    let mut ent = HashMap::new();
+                    ent.insert(
+                        "id".to_string(),
+                        NbtTag::String("minecraft:skeleton".to_string()),
+                    );
+                    let mut sd = HashMap::new();
+                    sd.insert("entity".to_string(), NbtTag::Compound(ent));
+                    spawner.insert("SpawnData".to_string(), NbtTag::Compound(sd));
+                    chunk.insert(
+                        "block_entities".to_string(),
+                        NbtTag::List(vec![NbtTag::Compound(spawner)]),
+                    );
+                }
+
                 chunks.push((cx, cz, NbtTag::Compound(chunk)));
             }
         }
@@ -350,6 +431,12 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                 chunk.insert("yPos".to_string(), NbtTag::Int(0));
                 chunk.insert("zPos".to_string(), NbtTag::Int(cz as i32));
                 chunk.insert("sections".to_string(), NbtTag::List(sec_tags));
+                if (cx, cz) == (3, 3) {
+                    chunk.insert(
+                        "structures".to_string(),
+                        build_demo_structures_compound(&[("minecraft:bastion_remnant", 62, 42, 62)]),
+                    );
+                }
                 chunks.push((cx, cz, NbtTag::Compound(chunk)));
             }
         }

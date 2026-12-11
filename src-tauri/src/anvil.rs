@@ -33,6 +33,16 @@ pub struct DimensionSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PlayerPosition {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub dimension: String,
+    pub yaw: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorldSummary {
     pub path: String,
     pub folder_name: String,
@@ -43,6 +53,7 @@ pub struct WorldSummary {
     pub spawn_x: i32,
     pub spawn_y: i32,
     pub spawn_z: i32,
+    pub player: Option<PlayerPosition>,
     pub last_played: Option<i64>,
     pub game_type: Option<i32>,
     pub icon_data_url: Option<String>,
@@ -436,6 +447,137 @@ fn read_icon_data_url(world_dir: &Path) -> Option<String> {
     Some(format!("data:image/png;base64,{encoded}"))
 }
 
+fn extract_player_from_compound(player_tag: &NbtTag) -> Option<PlayerPosition> {
+    let pos_list = player_tag
+        .get("Pos")
+        .or_else(|| player_tag.get("pos"))
+        .and_then(|t| t.as_list())?;
+    if pos_list.len() < 3 {
+        return None;
+    }
+    let px = pos_list[0].as_f64()?;
+    let py = pos_list[1].as_f64()?;
+    let pz = pos_list[2].as_f64()?;
+    if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+        return None;
+    }
+
+    let dimension = match player_tag
+        .get("Dimension")
+        .or_else(|| player_tag.get("dimension"))
+    {
+        Some(NbtTag::String(s)) => {
+            if s.contains(':') {
+                s.clone()
+            } else {
+                format!("minecraft:{s}")
+            }
+        }
+        Some(tag) => match tag.as_i32() {
+            Some(-1) => "minecraft:the_nether".to_string(),
+            Some(1) => "minecraft:the_end".to_string(),
+            Some(0) | None => "minecraft:overworld".to_string(),
+            Some(other) => format!("DIM{other}"),
+        },
+        None => "minecraft:overworld".to_string(),
+    };
+
+    let yaw = player_tag
+        .get("Rotation")
+        .or_else(|| player_tag.get("rotation"))
+        .and_then(|t| t.as_list())
+        .and_then(|rot| rot.first())
+        .and_then(|v| v.as_f32())
+        .filter(|v| v.is_finite());
+
+    Some(PlayerPosition {
+        x: px.floor() as i32,
+        y: py.floor() as i32,
+        z: pz.floor() as i32,
+        dimension,
+        yaw,
+    })
+}
+
+/// Reads the player's latest saved coordinates & dimension from `level.dat` or `playerdata/*.dat` / `players/data/*.dat`.
+pub fn read_player_position(world_dir: &Path) -> Option<PlayerPosition> {
+    let expanded = if world_dir.starts_with("~") {
+        expand_tilde(&world_dir.to_string_lossy())
+    } else {
+        world_dir.to_path_buf()
+    };
+    let world_dir = expanded.as_path();
+
+    // 1. Check most recently modified player `.dat` in `playerdata/` or `players/data/` (26.x + multiplayer + singleplayer)
+    let mut candidate_files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for rel in [
+        PathBuf::from("playerdata"),
+        PathBuf::from("players").join("data"),
+        PathBuf::from("players"),
+    ] {
+        let dir = world_dir.join(rel);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("dat") {
+                    continue;
+                }
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                candidate_files.push((mtime, path));
+            }
+        }
+    }
+    candidate_files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let level_dat_path = world_dir.join("level.dat");
+    let level_mtime = fs::metadata(&level_dat_path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+
+    // If a `playerdata/<uuid>.dat` is newer than or equal to `level.dat`, try it first
+    if let Some((newest_mtime, newest_path)) = candidate_files.first() {
+        if *newest_mtime >= level_mtime {
+            if let Ok(bytes) = fs::read(newest_path) {
+                if let Ok(root) = parse_maybe_gzipped_nbt(&bytes) {
+                    let compound = root.get("Data").unwrap_or(&root);
+                    if let Some(pos) = extract_player_from_compound(compound) {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check `level.dat -> Data -> Player`
+    if let Ok(bytes) = fs::read(&level_dat_path) {
+        if let Ok(root) = parse_maybe_gzipped_nbt(&bytes) {
+            let data = root.get("Data").unwrap_or(&root);
+            if let Some(player_tag) = data.get("Player").or_else(|| data.get("player")) {
+                if let Some(pos) = extract_player_from_compound(player_tag) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to any remaining `.dat` in `playerdata/` or `players/data/`
+    for (_, path) in candidate_files {
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(root) = parse_maybe_gzipped_nbt(&bytes) {
+                let compound = root.get("Data").unwrap_or(&root);
+                if let Some(pos) = extract_player_from_compound(compound) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
     let expanded = if world_dir.starts_with("~") {
         expand_tilde(&world_dir.to_string_lossy())
@@ -544,6 +686,8 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
         ));
     }
 
+    let player = read_player_position(world_dir);
+
     Ok(WorldSummary {
         path: world_dir.to_string_lossy().into_owned(),
         folder_name,
@@ -554,6 +698,7 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
         spawn_x,
         spawn_y,
         spawn_z,
+        player,
         last_played,
         game_type,
         icon_data_url: read_icon_data_url(world_dir),

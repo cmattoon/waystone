@@ -1,20 +1,20 @@
 import React from "react";
 import { cleanMcName, convertPortalCoords } from "../constants";
-import type { BlockInspectInfo, CameraState } from "../types";
+import type { BlockInspectInfo } from "../types";
 
 interface StatusBarProps {
   inspectInfo: BlockInspectInfo | null;
   dimensionId: string;
-  camera: CameraState;
+  zoom: number;
   loadingTiles: number;
   loadedTiles: number;
   totalRegions: number;
 }
 
-export const StatusBar: React.FC<StatusBarProps> = ({
+const StatusBarInner: React.FC<StatusBarProps> = ({
   inspectInfo,
   dimensionId,
-  camera,
+  zoom,
   loadingTiles,
   loadedTiles,
   totalRegions,
@@ -81,9 +81,11 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </span>
         )}
         <span className="status-pill mono-small">
-          Zoom {camera.zoom >= 1 ? `${camera.zoom.toFixed(1)}×` : `1:${Math.round(1 / camera.zoom)}`}
+          Zoom {zoom >= 1 ? `${zoom.toFixed(1)}×` : `1:${Math.round(1 / zoom)}`}
         </span>
       </div>
     </footer>
   );
 };
+
+export const StatusBar = React.memo(StatusBarInner);

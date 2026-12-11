@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Camera,
+  Castle,
   Compass,
   FolderOpen,
   Grid,
   Hand,
   Layers,
+  LocateFixed,
   MapPin,
   Mountain,
   RefreshCw,
@@ -16,6 +18,7 @@ import {
 } from "lucide-react";
 import type {
   DimensionSummary,
+  PlayerPosition,
   RenderSettings,
   ToolMode,
   WorldSummary,
@@ -24,16 +27,21 @@ import type {
 interface TopToolbarProps {
   world: WorldSummary;
   activeDimension: DimensionSummary;
+  player: PlayerPosition | null;
   onSelectDimension: (dimId: string) => void;
   toolMode: ToolMode;
   onSelectToolMode: (mode: ToolMode) => void;
   settings: RenderSettings;
   onChangeSettings: React.Dispatch<React.SetStateAction<RenderSettings>>;
+  showStructures: boolean;
+  structuresLoading: boolean;
+  onToggleStructures: () => void;
   showGrid: boolean;
   onToggleGrid: () => void;
   showLabels: boolean;
   onToggleLabels: () => void;
   onJumpToCoords: (x: number, z: number) => void;
+  onCenterOnPlayer: () => void;
   onJumpToSpawn: () => void;
   onReloadTiles: () => void;
   onExportPng: () => void;
@@ -43,16 +51,21 @@ interface TopToolbarProps {
 const TopToolbarInner: React.FC<TopToolbarProps> = ({
   world,
   activeDimension,
+  player,
   onSelectDimension,
   toolMode,
   onSelectToolMode,
   settings,
   onChangeSettings,
+  showStructures,
+  structuresLoading,
+  onToggleStructures,
   showGrid,
   onToggleGrid,
   showLabels,
   onToggleLabels,
   onJumpToCoords,
+  onCenterOnPlayer,
   onJumpToSpawn,
   onReloadTiles,
   onExportPng,
@@ -128,6 +141,10 @@ const TopToolbarInner: React.FC<TopToolbarProps> = ({
       onJumpToCoords(parts[0], parts[2]);
     }
   };
+
+  const playerTooltip = player
+    ? `Center on Player (${player.x}, ${player.y}, ${player.z} • ${player.dimension.replace(/^minecraft:/, "")}) — shortcut C`
+    : "Center on Player (reads latest saved player position)";
 
   return (
     <header className="top-toolbar">
@@ -222,8 +239,18 @@ const TopToolbarInner: React.FC<TopToolbarProps> = ({
         </button>
       </div>
 
-      {/* Right: Y-Slicer, Shading Controls, Go-To & Snapshot */}
+      {/* Right: Structure Finder, Y-Slicer, Shading, Player/Spawn & Snapshot */}
       <div className="toolbar-group">
+        <button
+          type="button"
+          className={`icon-action-btn structure-toggle-btn ${showStructures ? "active" : ""}`}
+          onClick={onToggleStructures}
+          title="Toggle Structure Finder Overlay (Villages, Treasure, Shipwrecks, Outposts, Temples, Modded Structures & Spawners — shortcut F)"
+        >
+          <Castle size={15} />
+          <span>{structuresLoading ? "Scanning…" : "Structures"}</span>
+        </button>
+
         <div className="y-slicer-inline" title="Maximum Y Elevation Cutaway">
           <Layers size={14} className="muted-icon" />
           <span className="y-label">Y ≤ {sliderY}</span>
@@ -392,9 +419,19 @@ const TopToolbarInner: React.FC<TopToolbarProps> = ({
 
         <button
           type="button"
+          className="icon-action-btn player-btn"
+          onClick={onCenterOnPlayer}
+          title={playerTooltip}
+        >
+          <LocateFixed size={15} />
+          <span>Player</span>
+        </button>
+
+        <button
+          type="button"
           className="icon-only-btn"
           onClick={onJumpToSpawn}
-          title={`Center on Spawn (${world.spawnX}, ${world.spawnZ})`}
+          title={`Center on World Spawn (${world.spawnX}, ${world.spawnZ})`}
         >
           <Compass size={15} />
         </button>
@@ -403,7 +440,7 @@ const TopToolbarInner: React.FC<TopToolbarProps> = ({
           type="button"
           className="icon-only-btn"
           onClick={onReloadTiles}
-          title="Re-read Chunks from Disk"
+          title="Re-read Chunks & Structures from Disk"
         >
           <RefreshCw size={15} />
         </button>

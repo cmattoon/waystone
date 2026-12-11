@@ -8,17 +8,22 @@ import { TopToolbar } from "./components/TopToolbar";
 import { WorldPickerModal } from "./components/WorldPickerModal";
 import {
   convertPortalCoords,
+  DEFAULT_ENABLED_STRUCTURE_CATEGORIES,
+  getStructureMeta,
   makeId,
   polygonCentroid,
+  STRUCTURE_CATEGORIES,
 } from "./constants";
 import type {
   BlockInspectInfo,
   CameraState,
   Coord2D,
+  DetectedStructure,
   DiscoveredWorld,
   Landmark,
   MapShape,
   OpenWorldResponse,
+  PlayerPosition,
   RenderSettings,
   ToolMode,
   WorldAtlasData,
@@ -27,8 +32,10 @@ import type {
 
 export const App: React.FC = () => {
   const [world, setWorld] = useState<WorldSummary | null>(null);
+  const [playerPos, setPlayerPos] = useState<PlayerPosition | null>(null);
   const [atlas, setAtlas] = useState<WorldAtlasData | null>(null);
   const [discoveredWorlds, setDiscoveredWorlds] = useState<DiscoveredWorld[]>([]);
+  const [customSearchPaths, setCustomSearchPaths] = useState<string[]>([]);
   const [showWorldModal, setShowWorldModal] = useState(true);
   const [loadingWorld, setLoadingWorld] = useState(false);
   const [worldError, setWorldError] = useState<string | null>(null);
@@ -36,6 +43,8 @@ export const App: React.FC = () => {
   const [activeDimId, setActiveDimId] = useState<string>("minecraft:overworld");
   const cameraByDimRef = useRef<Record<string, CameraState>>({});
   const [camera, setCamera] = useState<CameraState>({ x: 0, z: 0, zoom: 2 });
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
 
   const [settings, setSettings] = useState<RenderSettings>({
     maxY: 320,
@@ -44,6 +53,15 @@ export const App: React.FC = () => {
     waterDepth: true,
     biomeShading: true,
   });
+
+  // Structure Finder state (OFF by default as requested!)
+  const [showStructures, setShowStructures] = useState(false);
+  const [structures, setStructures] = useState<DetectedStructure[]>([]);
+  const [structuresLoading, setStructuresLoading] = useState(false);
+  const structuresCacheRef = useRef<Record<string, DetectedStructure[]>>({});
+  const [enabledStructureCategories, setEnabledStructureCategories] = useState<
+    Set<string>
+  >(() => new Set(DEFAULT_ENABLED_STRUCTURE_CATEGORIES));
 
   const [showGrid, setShowGrid] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
@@ -54,6 +72,9 @@ export const App: React.FC = () => {
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null);
 
   const [inspectInfo, setInspectInfo] = useState<BlockInspectInfo | null>(null);
+  const inspectInfoRef = useRef<BlockInspectInfo | null>(null);
+  inspectInfoRef.current = inspectInfo;
+
   const [tileProgress, setTileProgress] = useState({ loading: 0, loaded: 0 });
   const [cacheEpoch, setCacheEpoch] = useState(0);
   const [saveStatus, setSaveStatus] = useState("Saved to sidecar JSON");
@@ -72,11 +93,15 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Discover local saves on startup
+  // Discover local + custom-folder saves on startup
   useEffect(() => {
     void (async () => {
       try {
-        const list = await mapperApi.listDiscoveredWorlds();
+        const [appCfg, list] = await Promise.all([
+          mapperApi.getAppSettings(),
+          mapperApi.listDiscoveredWorlds(),
+        ]);
+        setCustomSearchPaths(appCfg.customSearchPaths ?? []);
         setDiscoveredWorlds(list);
       } catch {
         // ignore discovery error
@@ -86,7 +111,10 @@ export const App: React.FC = () => {
 
   const applyOpenedWorld = useCallback((payload: OpenWorldResponse) => {
     dirtyAtlasRef.current = false;
+    structuresCacheRef.current = {};
+    setStructures([]);
     setWorld(payload.world);
+    setPlayerPos(payload.world.player ?? null);
     setAtlas(payload.atlas);
     setWorldError(null);
     setShowWorldModal(false);
@@ -98,7 +126,6 @@ export const App: React.FC = () => {
     const initialDim = payload.world.dimensions[0];
     setActiveDimId(initialDim.id);
 
-    // Center on Spawn if within generated regions, else center of generated regions!
     const spawnRx = Math.floor(payload.world.spawnX / 512);
     const spawnRz = Math.floor(payload.world.spawnZ / 512);
     const hasSpawnRegion = initialDim.regions.some(
@@ -150,6 +177,42 @@ export const App: React.FC = () => {
     }
   }, [handleOpenWorldPath]);
 
+  const handleAddSearchPath = useCallback(
+    async (path: string) => {
+      setWorldError(null);
+      try {
+        const bundle = await mapperApi.addSearchPath(path);
+        setCustomSearchPaths(bundle.settings.customSearchPaths);
+        setDiscoveredWorlds(bundle.worlds);
+        showToast(`Added folder • ${bundle.worlds.length} saves discovered`);
+      } catch (err) {
+        setWorldError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [showToast],
+  );
+
+  const handleBrowseSearchFolder = useCallback(async () => {
+    const folder = await mapperApi.pickSearchDirectory();
+    if (folder) {
+      await handleAddSearchPath(folder);
+    }
+  }, [handleAddSearchPath]);
+
+  const handleRemoveSearchPath = useCallback(
+    async (path: string) => {
+      try {
+        const bundle = await mapperApi.removeSearchPath(path);
+        setCustomSearchPaths(bundle.settings.customSearchPaths);
+        setDiscoveredWorlds(bundle.worlds);
+        showToast("Removed custom search folder");
+      } catch (err) {
+        setWorldError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [showToast],
+  );
+
   const handleOpenDemo = useCallback(async () => {
     setLoadingWorld(true);
     setWorldError(null);
@@ -171,10 +234,48 @@ export const App: React.FC = () => {
     );
   }, [world, activeDimId]);
 
+  // Lazy Structure Scanner when `showStructures` is enabled
+  useEffect(() => {
+    if (!showStructures || !activeDimension) return;
+    const regionDir = activeDimension.regionDir;
+    const cached = structuresCacheRef.current[regionDir];
+    if (cached) {
+      setStructures(cached);
+      return;
+    }
+
+    let cancelled = false;
+    setStructuresLoading(true);
+    void (async () => {
+      try {
+        const found = await mapperApi.scanStructures(regionDir);
+        if (!cancelled) {
+          structuresCacheRef.current[regionDir] = found;
+          setStructures(found);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showToast(
+            `Structure scan error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setStructuresLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [showStructures, activeDimension, cacheEpoch, showToast]);
+
   const switchDimension = useCallback(
     (nextDimId: string, overrideTarget?: { x: number; z: number }) => {
       if (!world) return;
-      cameraByDimRef.current[activeDimId] = camera;
+      const curCam = cameraRef.current;
+      cameraByDimRef.current[activeDimId] = curCam;
       const targetDim =
         world.dimensions.find((d) => d.id === nextDimId) ?? world.dimensions[0];
       setActiveDimId(targetDim.id);
@@ -184,7 +285,7 @@ export const App: React.FC = () => {
         const nextCam = {
           x: overrideTarget.x,
           z: overrideTarget.z,
-          zoom: Math.max(camera.zoom, 2),
+          zoom: Math.max(curCam.zoom, 2),
         };
         cameraByDimRef.current[targetDim.id] = nextCam;
         setCamera(nextCam);
@@ -202,8 +303,42 @@ export const App: React.FC = () => {
         caveMode: targetDim.id.endsWith("the_nether"),
       }));
     },
-    [world, activeDimId, camera],
+    [world, activeDimId],
   );
+
+  const handleCenterOnPlayer = useCallback(async () => {
+    if (!world || !activeDimension) return;
+    let latest: PlayerPosition | null = null;
+    try {
+      latest = await mapperApi.getPlayerPosition(world.path);
+    } catch {
+      latest = playerPos;
+    }
+    const target = latest ?? playerPos;
+    if (!target) {
+      showToast("No saved player data found in this world yet.");
+      return;
+    }
+    setPlayerPos(target);
+
+    if (target.dimension !== activeDimension.id) {
+      const dimExists = world.dimensions.some((d) => d.id === target.dimension);
+      if (dimExists) {
+        switchDimension(target.dimension, { x: target.x, z: target.z });
+      } else {
+        setCamera((c) => ({ ...c, x: target.x, z: target.z, zoom: Math.max(c.zoom, 2.5) }));
+      }
+    } else {
+      setCamera((c) => ({
+        ...c,
+        x: target.x,
+        z: target.z,
+        zoom: Math.max(c.zoom, 2.5),
+      }));
+    }
+    const dimShort = target.dimension.replace(/^minecraft:/, "");
+    showToast(`Centered on Player (${target.x}, ${target.y}, ${target.z} • ${dimShort})`);
+  }, [world, activeDimension, playerPos, switchDimension, showToast]);
 
   // Debounced Sidecar Auto-Save
   const mutateAtlas = useCallback(
@@ -260,6 +395,40 @@ export const App: React.FC = () => {
       setSelectedLandmarkId(newLm.id);
       setToolMode("pan");
       showToast(`Added landmark at (${x}, ${y}, ${z})`);
+    },
+    [activeDimension, mutateAtlas, showToast],
+  );
+
+  const handlePromoteStructureToLandmark = useCallback(
+    (st: DetectedStructure) => {
+      if (!activeDimension) return;
+      const meta = getStructureMeta(st.category);
+      const now = new Date().toISOString();
+      const newLm: Landmark = {
+        id: makeId("lm"),
+        title: st.label,
+        dimension: activeDimension.id,
+        x: st.x,
+        y: st.y,
+        z: st.z,
+        icon: meta.landmarkIcon,
+        color: meta.color,
+        category: st.category === "village" ? "Village" : "Danger / Loot",
+        tags: [st.category],
+        notes: `Discovered structure: \`${st.structureId}\` at \`${st.x}, ${st.y}, ${st.z}\`.`,
+        visible: true,
+        pinned: false,
+        linkedLandmarkId: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      mutateAtlas((prev) => ({
+        ...prev,
+        landmarks: [newLm, ...prev.landmarks],
+      }));
+      setSelectedShapeId(null);
+      setSelectedLandmarkId(newLm.id);
+      showToast(`Saved "${st.label}" to Landmarks!`);
     },
     [activeDimension, mutateAtlas, showToast],
   );
@@ -346,11 +515,17 @@ export const App: React.FC = () => {
         case "m":
           setToolMode("measure");
           break;
+        case "c":
+          void handleCenterOnPlayer();
+          break;
+        case "f":
+          setShowStructures((s) => !s);
+          break;
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [draftPoints, toolMode, handleFinishDraftShape]);
+  }, [draftPoints, toolMode, handleFinishDraftShape, handleCenterOnPlayer]);
 
   // Create 8:1 Linked Portal Counterpart
   const handleCreateLinkedPortal = useCallback(
@@ -419,6 +594,318 @@ export const App: React.FC = () => {
     );
   }, []);
 
+  // Memoized callbacks for TopToolbar, Sidebar & DetailInspector so panels never re-render on pan/hover
+  const handleSelectToolMode = useCallback((m: ToolMode) => {
+    setDraftPoints([]);
+    setToolMode(m);
+  }, []);
+
+  const handleToggleStructures = useCallback(() => {
+    setShowStructures((v) => !v);
+  }, []);
+
+  const handleToggleStructureCategory = useCallback((catId: string) => {
+    setEnabledStructureCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(catId)) next.delete(catId);
+      else next.add(catId);
+      return next;
+    });
+  }, []);
+
+  const handleSetAllStructureCategories = useCallback(
+    (mode: "all" | "major" | "none") => {
+      if (mode === "none") {
+        setEnabledStructureCategories(new Set());
+      } else if (mode === "major") {
+        setEnabledStructureCategories(
+          new Set(DEFAULT_ENABLED_STRUCTURE_CATEGORIES),
+        );
+      } else {
+        setEnabledStructureCategories(
+          new Set(STRUCTURE_CATEGORIES.map((c) => c.id)),
+        );
+      }
+    },
+    [],
+  );
+
+  const handleToggleGrid = useCallback(() => setShowGrid((g) => !g), []);
+  const handleToggleLabels = useCallback(() => setShowLabels((l) => !l), []);
+
+  const handleJumpToCoords = useCallback(
+    (x: number, z: number) => {
+      setCamera((c) => ({ ...c, x, z, zoom: Math.max(c.zoom, 2) }));
+      showToast(`Centered on X ${x}, Z ${z}`);
+    },
+    [showToast],
+  );
+
+  const handleJumpToSpawn = useCallback(() => {
+    if (!world || !activeDimension) return;
+    if (activeDimension.id !== "minecraft:overworld") {
+      switchDimension("minecraft:overworld", {
+        x: world.spawnX,
+        z: world.spawnZ,
+      });
+    } else {
+      setCamera((c) => ({
+        ...c,
+        x: world.spawnX,
+        z: world.spawnZ,
+        zoom: Math.max(c.zoom, 2),
+      }));
+    }
+  }, [world, activeDimension, switchDimension]);
+
+  const handleReloadTiles = useCallback(async () => {
+    await mapperApi.clearTileCache();
+    structuresCacheRef.current = {};
+    if (world) {
+      try {
+        const refreshedPlayer = await mapperApi.getPlayerPosition(world.path);
+        if (refreshedPlayer) setPlayerPos(refreshedPlayer);
+      } catch {
+        // ignore
+      }
+    }
+    setCacheEpoch((e) => e + 1);
+    showToast("Reloading world chunks & structures from disk…");
+  }, [world, showToast]);
+
+  const handleExportPng = useCallback(async () => {
+    if (!world || !activeDimension) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dataUrl = canvas.toDataURL("image/png");
+    const saved = await mapperApi.exportPngSnapshot(
+      dataUrl,
+      `${world.folderName}-${activeDimension.name.toLowerCase().replace(/\s+/g, "-")}.png`,
+    );
+    if (saved) {
+      showToast(`Saved map snapshot: ${saved}`);
+    }
+  }, [world, activeDimension, showToast]);
+
+  const handleOpenWorldPicker = useCallback(() => setShowWorldModal(true), []);
+
+  const handleSidebarSelectLandmark = useCallback(
+    (lm: Landmark, flyTo: boolean) => {
+      setSelectedShapeId(null);
+      setSelectedLandmarkId(lm.id);
+      if (flyTo && world && activeDimension) {
+        if (lm.dimension !== activeDimension.id) {
+          const exists = world.dimensions.some((d) => d.id === lm.dimension);
+          if (exists) {
+            switchDimension(lm.dimension, { x: lm.x, z: lm.z });
+          } else {
+            showToast(
+              `${lm.dimension} has no generated regions yet in this world.`,
+            );
+          }
+        } else {
+          setCamera((c) => ({
+            ...c,
+            x: lm.x,
+            z: lm.z,
+            zoom: Math.max(c.zoom, 2.5),
+          }));
+        }
+      }
+    },
+    [world, activeDimension, switchDimension, showToast],
+  );
+
+  const handleSidebarSelectShape = useCallback(
+    (sh: MapShape, flyTo: boolean) => {
+      setSelectedLandmarkId(null);
+      setSelectedShapeId(sh.id);
+      if (flyTo && world && activeDimension) {
+        const center = polygonCentroid(sh.points);
+        if (sh.dimension !== activeDimension.id) {
+          if (world.dimensions.some((d) => d.id === sh.dimension)) {
+            switchDimension(sh.dimension, center);
+          }
+        } else {
+          setCamera((c) => ({ ...c, x: center.x, z: center.z }));
+        }
+      }
+    },
+    [world, activeDimension, switchDimension],
+  );
+
+  const handleToggleLandmarkVisible = useCallback(
+    (id: string) =>
+      mutateAtlas((prev) => ({
+        ...prev,
+        landmarks: prev.landmarks.map((l) =>
+          l.id === id ? { ...l, visible: !l.visible } : l,
+        ),
+      })),
+    [mutateAtlas],
+  );
+
+  const handleToggleShapeVisible = useCallback(
+    (id: string) =>
+      mutateAtlas((prev) => ({
+        ...prev,
+        shapes: prev.shapes.map((s) =>
+          s.id === id ? { ...s, visible: !s.visible } : s,
+        ),
+      })),
+    [mutateAtlas],
+  );
+
+  const handleUpdateWorldNotes = useCallback(
+    (notes: string) => mutateAtlas((prev) => ({ ...prev, worldNotes: notes })),
+    [mutateAtlas],
+  );
+
+  const handleCreateLandmarkAtCenter = useCallback(() => {
+    const cam = cameraRef.current;
+    createLandmarkAt(
+      Math.round(cam.x),
+      inspectInfoRef.current?.y ?? 64,
+      Math.round(cam.z),
+    );
+  }, [createLandmarkAt]);
+
+  const handleImportJson = useCallback(async () => {
+    try {
+      const imported = await mapperApi.importAtlasInteractive();
+      if (!imported) return;
+      mutateAtlas(() => imported);
+      showToast(
+        `Imported ${imported.landmarks.length} landmarks & ${imported.shapes.length} overlays!`,
+      );
+    } catch (err) {
+      showToast(
+        `Import failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }, [mutateAtlas, showToast]);
+
+  const handleExportJson = useCallback(async () => {
+    if (!atlas) return;
+    const path = await mapperApi.exportAtlasInteractive(atlas);
+    if (path) {
+      showToast(`Exported JSON sidecar to ${path}`);
+    }
+  }, [atlas, showToast]);
+
+  const handleUpdateLandmark = useCallback(
+    (updated: Landmark) =>
+      mutateAtlas((prev) => ({
+        ...prev,
+        landmarks: prev.landmarks.map((l) => (l.id === updated.id ? updated : l)),
+      })),
+    [mutateAtlas],
+  );
+
+  const handleDeleteLandmark = useCallback(
+    (id: string) => {
+      mutateAtlas((prev) => ({
+        ...prev,
+        landmarks: prev.landmarks
+          .filter((l) => l.id !== id)
+          .map((l) =>
+            l.linkedLandmarkId === id ? { ...l, linkedLandmarkId: null } : l,
+          ),
+      }));
+      setSelectedLandmarkId(null);
+      showToast("Deleted landmark");
+    },
+    [mutateAtlas, showToast],
+  );
+
+  const handleUpdateShape = useCallback(
+    (updated: MapShape) =>
+      mutateAtlas((prev) => ({
+        ...prev,
+        shapes: prev.shapes.map((s) => (s.id === updated.id ? updated : s)),
+      })),
+    [mutateAtlas],
+  );
+
+  const handleDeleteShape = useCallback(
+    (id: string) => {
+      mutateAtlas((prev) => ({
+        ...prev,
+        shapes: prev.shapes.filter((s) => s.id !== id),
+      }));
+      setSelectedShapeId(null);
+      showToast("Deleted overlay");
+    },
+    [mutateAtlas, showToast],
+  );
+
+  const handleJumpToLandmark = useCallback(
+    (target: Landmark) => {
+      if (!world || !activeDimension) return;
+      setSelectedShapeId(null);
+      setSelectedLandmarkId(target.id);
+      if (target.dimension !== activeDimension.id) {
+        if (world.dimensions.some((d) => d.id === target.dimension)) {
+          switchDimension(target.dimension, { x: target.x, z: target.z });
+        } else {
+          showToast(
+            `Dimension ${target.dimension} has not been explored in this save yet.`,
+          );
+        }
+      } else {
+        setCamera((c) => ({
+          ...c,
+          x: target.x,
+          z: target.z,
+          zoom: Math.max(c.zoom, 2.5),
+        }));
+      }
+    },
+    [world, activeDimension, switchDimension, showToast],
+  );
+
+  const handleFlyToCoords = useCallback(
+    (dimId: string, x: number, z: number) => {
+      if (!world || !activeDimension) return;
+      if (dimId !== activeDimension.id) {
+        if (world.dimensions.some((d) => d.id === dimId)) {
+          switchDimension(dimId, { x, z });
+        }
+      } else {
+        setCamera((c) => ({ ...c, x, z }));
+      }
+    },
+    [world, activeDimension, switchDimension],
+  );
+
+  const handleCloseInspector = useCallback(() => {
+    setSelectedLandmarkId(null);
+    setSelectedShapeId(null);
+  }, []);
+
+  const handleCanvasSelectLandmark = useCallback((id: string | null) => {
+    setSelectedShapeId(null);
+    setSelectedLandmarkId(id);
+  }, []);
+
+  const handleCanvasSelectShape = useCallback((id: string | null) => {
+    setSelectedLandmarkId(null);
+    setSelectedShapeId(id);
+  }, []);
+
+  const handleStartRouteFromContext = useCallback((x: number, z: number) => {
+    setToolMode("route");
+    setDraftPoints([{ x, z }]);
+  }, []);
+
+  const spawnCoord = useMemo(
+    () =>
+      world
+        ? { x: world.spawnX, y: world.spawnY, z: world.spawnZ }
+        : null,
+    [world],
+  );
+
   return (
     <div className="app-root">
       {world && atlas && activeDimension && (
@@ -426,55 +913,25 @@ export const App: React.FC = () => {
           <TopToolbar
             world={world}
             activeDimension={activeDimension}
-            onSelectDimension={(id) => switchDimension(id)}
+            player={playerPos}
+            onSelectDimension={switchDimension}
             toolMode={toolMode}
-            onSelectToolMode={(m) => {
-              setDraftPoints([]);
-              setToolMode(m);
-            }}
+            onSelectToolMode={handleSelectToolMode}
             settings={settings}
             onChangeSettings={setSettings}
+            showStructures={showStructures}
+            structuresLoading={structuresLoading}
+            onToggleStructures={handleToggleStructures}
             showGrid={showGrid}
-            onToggleGrid={() => setShowGrid((g) => !g)}
+            onToggleGrid={handleToggleGrid}
             showLabels={showLabels}
-            onToggleLabels={() => setShowLabels((l) => !l)}
-            onJumpToCoords={(x, z) => {
-              setCamera((c) => ({ ...c, x, z, zoom: Math.max(c.zoom, 2) }));
-              showToast(`Centered on X ${x}, Z ${z}`);
-            }}
-            onJumpToSpawn={() => {
-              if (activeDimension.id !== "minecraft:overworld") {
-                switchDimension("minecraft:overworld", {
-                  x: world.spawnX,
-                  z: world.spawnZ,
-                });
-              } else {
-                setCamera((c) => ({
-                  ...c,
-                  x: world.spawnX,
-                  z: world.spawnZ,
-                  zoom: Math.max(c.zoom, 2),
-                }));
-              }
-            }}
-            onReloadTiles={async () => {
-              await mapperApi.clearTileCache();
-              setCacheEpoch((e) => e + 1);
-              showToast("Reloading world chunks from disk…");
-            }}
-            onExportPng={async () => {
-              const canvas = canvasRef.current;
-              if (!canvas) return;
-              const dataUrl = canvas.toDataURL("image/png");
-              const saved = await mapperApi.exportPngSnapshot(
-                dataUrl,
-                `${world.folderName}-${activeDimension.name.toLowerCase().replace(/\s+/g, "-")}.png`,
-              );
-              if (saved) {
-                showToast(`Saved map snapshot: ${saved}`);
-              }
-            }}
-            onOpenWorldPicker={() => setShowWorldModal(true)}
+            onToggleLabels={handleToggleLabels}
+            onJumpToCoords={handleJumpToCoords}
+            onCenterOnPlayer={handleCenterOnPlayer}
+            onJumpToSpawn={handleJumpToSpawn}
+            onReloadTiles={handleReloadTiles}
+            onExportPng={handleExportPng}
+            onOpenWorldPicker={handleOpenWorldPicker}
           />
 
           <div className="workspace-body">
@@ -485,108 +942,32 @@ export const App: React.FC = () => {
               selectedLandmarkId={selectedLandmarkId}
               selectedShapeId={selectedShapeId}
               saveStatusText={saveStatus}
-              onSelectLandmark={(lm, flyTo) => {
-                setSelectedShapeId(null);
-                setSelectedLandmarkId(lm.id);
-                if (flyTo) {
-                  if (lm.dimension !== activeDimension.id) {
-                    const exists = world.dimensions.some(
-                      (d) => d.id === lm.dimension,
-                    );
-                    if (exists) {
-                      switchDimension(lm.dimension, { x: lm.x, z: lm.z });
-                    } else {
-                      showToast(
-                        `${lm.dimension} has no generated regions yet in this world.`,
-                      );
-                    }
-                  } else {
-                    setCamera((c) => ({
-                      ...c,
-                      x: lm.x,
-                      z: lm.z,
-                      zoom: Math.max(c.zoom, 2.5),
-                    }));
-                  }
-                }
-              }}
-              onSelectShape={(sh, flyTo) => {
-                setSelectedLandmarkId(null);
-                setSelectedShapeId(sh.id);
-                if (flyTo) {
-                  const center = polygonCentroid(sh.points);
-                  if (sh.dimension !== activeDimension.id) {
-                    if (world.dimensions.some((d) => d.id === sh.dimension)) {
-                      switchDimension(sh.dimension, center);
-                    }
-                  } else {
-                    setCamera((c) => ({ ...c, x: center.x, z: center.z }));
-                  }
-                }
-              }}
-              onToggleLandmarkVisible={(id) =>
-                mutateAtlas((prev) => ({
-                  ...prev,
-                  landmarks: prev.landmarks.map((l) =>
-                    l.id === id ? { ...l, visible: !l.visible } : l,
-                  ),
-                }))
-              }
-              onToggleShapeVisible={(id) =>
-                mutateAtlas((prev) => ({
-                  ...prev,
-                  shapes: prev.shapes.map((s) =>
-                    s.id === id ? { ...s, visible: !s.visible } : s,
-                  ),
-                }))
-              }
-              onUpdateWorldNotes={(notes) =>
-                mutateAtlas((prev) => ({ ...prev, worldNotes: notes }))
-              }
-              onActivateTool={(m) => {
-                setDraftPoints([]);
-                setToolMode(m);
-              }}
-              onCreateLandmarkAtCenter={() =>
-                createLandmarkAt(
-                  Math.round(camera.x),
-                  inspectInfo?.y ?? 64,
-                  Math.round(camera.z),
-                )
-              }
-              onImportJson={async () => {
-                try {
-                  const imported = await mapperApi.importAtlasInteractive();
-                  if (!imported) return;
-                  mutateAtlas(() => imported);
-                  showToast(
-                    `Imported ${imported.landmarks.length} landmarks & ${imported.shapes.length} overlays!`,
-                  );
-                } catch (err) {
-                  showToast(
-                    `Import failed: ${err instanceof Error ? err.message : String(err)}`,
-                  );
-                }
-              }}
-              onExportJson={async () => {
-                const path = await mapperApi.exportAtlasInteractive(atlas);
-                if (path) {
-                  showToast(`Exported JSON sidecar to ${path}`);
-                }
-              }}
+              onSelectLandmark={handleSidebarSelectLandmark}
+              onSelectShape={handleSidebarSelectShape}
+              onToggleLandmarkVisible={handleToggleLandmarkVisible}
+              onToggleShapeVisible={handleToggleShapeVisible}
+              onUpdateWorldNotes={handleUpdateWorldNotes}
+              onActivateTool={handleSelectToolMode}
+              onCreateLandmarkAtCenter={handleCreateLandmarkAtCenter}
+              onImportJson={handleImportJson}
+              onExportJson={handleExportJson}
               onToast={showToast}
             />
 
             <MapCanvas
               dimension={activeDimension}
-              spawn={{
-                x: world.spawnX,
-                y: world.spawnY,
-                z: world.spawnZ,
-              }}
+              spawn={spawnCoord}
+              player={playerPos}
               camera={camera}
               onCameraChange={setCamera}
               settings={settings}
+              showStructures={showStructures}
+              structures={structures}
+              structuresLoading={structuresLoading}
+              enabledStructureCategories={enabledStructureCategories}
+              onToggleStructureCategory={handleToggleStructureCategory}
+              onSetAllStructureCategories={handleSetAllStructureCategories}
+              onPromoteStructureToLandmark={handlePromoteStructureToLandmark}
               showGrid={showGrid}
               showLabels={showLabels}
               toolMode={toolMode}
@@ -598,18 +979,9 @@ export const App: React.FC = () => {
               onDraftPointsChange={setDraftPoints}
               onFinishDraftShape={handleFinishDraftShape}
               onCreateLandmarkAt={createLandmarkAt}
-              onSelectLandmark={(id) => {
-                setSelectedShapeId(null);
-                setSelectedLandmarkId(id);
-              }}
-              onSelectShape={(id) => {
-                setSelectedLandmarkId(null);
-                setSelectedShapeId(id);
-              }}
-              onStartRouteFromContext={(x, z) => {
-                setToolMode("route");
-                setDraftPoints([{ x, z }]);
-              }}
+              onSelectLandmark={handleCanvasSelectLandmark}
+              onSelectShape={handleCanvasSelectShape}
+              onStartRouteFromContext={handleStartRouteFromContext}
               onHoverInspect={setInspectInfo}
               onLoadingProgressChange={handleLoadingProgress}
               canvasRefOut={canvasRef}
@@ -622,81 +994,14 @@ export const App: React.FC = () => {
               shape={selectedShape}
               allLandmarks={atlas.landmarks}
               dimensions={world.dimensions}
-              onUpdateLandmark={(updated) =>
-                mutateAtlas((prev) => ({
-                  ...prev,
-                  landmarks: prev.landmarks.map((l) =>
-                    l.id === updated.id ? updated : l,
-                  ),
-                }))
-              }
-              onDeleteLandmark={(id) => {
-                mutateAtlas((prev) => ({
-                  ...prev,
-                  landmarks: prev.landmarks
-                    .filter((l) => l.id !== id)
-                    .map((l) =>
-                      l.linkedLandmarkId === id
-                        ? { ...l, linkedLandmarkId: null }
-                        : l,
-                    ),
-                }));
-                setSelectedLandmarkId(null);
-                showToast("Deleted landmark");
-              }}
-              onUpdateShape={(updated) =>
-                mutateAtlas((prev) => ({
-                  ...prev,
-                  shapes: prev.shapes.map((s) =>
-                    s.id === updated.id ? updated : s,
-                  ),
-                }))
-              }
-              onDeleteShape={(id) => {
-                mutateAtlas((prev) => ({
-                  ...prev,
-                  shapes: prev.shapes.filter((s) => s.id !== id),
-                }));
-                setSelectedShapeId(null);
-                showToast("Deleted overlay");
-              }}
+              onUpdateLandmark={handleUpdateLandmark}
+              onDeleteLandmark={handleDeleteLandmark}
+              onUpdateShape={handleUpdateShape}
+              onDeleteShape={handleDeleteShape}
               onCreateLinkedPortal={handleCreateLinkedPortal}
-              onJumpToLandmark={(target) => {
-                setSelectedShapeId(null);
-                setSelectedLandmarkId(target.id);
-                if (target.dimension !== activeDimension.id) {
-                  if (world.dimensions.some((d) => d.id === target.dimension)) {
-                    switchDimension(target.dimension, {
-                      x: target.x,
-                      z: target.z,
-                    });
-                  } else {
-                    showToast(
-                      `Dimension ${target.dimension} has not been explored in this save yet.`,
-                    );
-                  }
-                } else {
-                  setCamera((c) => ({
-                    ...c,
-                    x: target.x,
-                    z: target.z,
-                    zoom: Math.max(c.zoom, 2.5),
-                  }));
-                }
-              }}
-              onFlyToCoords={(dimId, x, z) => {
-                if (dimId !== activeDimension.id) {
-                  if (world.dimensions.some((d) => d.id === dimId)) {
-                    switchDimension(dimId, { x, z });
-                  }
-                } else {
-                  setCamera((c) => ({ ...c, x, z }));
-                }
-              }}
-              onClose={() => {
-                setSelectedLandmarkId(null);
-                setSelectedShapeId(null);
-              }}
+              onJumpToLandmark={handleJumpToLandmark}
+              onFlyToCoords={handleFlyToCoords}
+              onClose={handleCloseInspector}
               onToast={showToast}
             />
           </div>
@@ -704,7 +1009,7 @@ export const App: React.FC = () => {
           <StatusBar
             inspectInfo={inspectInfo}
             dimensionId={activeDimension.id}
-            camera={camera}
+            zoom={camera.zoom}
             loadingTiles={tileProgress.loading}
             loadedTiles={tileProgress.loaded}
             totalRegions={activeDimension.regionCount}
@@ -715,11 +1020,15 @@ export const App: React.FC = () => {
       {(showWorldModal || !world) && (
         <WorldPickerModal
           discoveredWorlds={discoveredWorlds}
+          customSearchPaths={customSearchPaths}
           hasActiveWorld={Boolean(world)}
           loading={loadingWorld}
           error={worldError}
           onSelectWorldPath={handleOpenWorldPath}
           onBrowseFolder={handleBrowseFolder}
+          onBrowseSearchFolder={handleBrowseSearchFolder}
+          onAddSearchPath={handleAddSearchPath}
+          onRemoveSearchPath={handleRemoveSearchPath}
           onOpenDemoWorld={handleOpenDemo}
           onClose={() => setShowWorldModal(false)}
         />

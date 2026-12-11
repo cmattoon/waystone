@@ -37,7 +37,7 @@ interface DetailInspectorProps {
   onToast: (msg: string) => void;
 }
 
-export const DetailInspector: React.FC<DetailInspectorProps> = ({
+const DetailInspectorInner: React.FC<DetailInspectorProps> = ({
   landmark,
   shape,
   allLandmarks,
@@ -615,3 +615,5 @@ export const DetailInspector: React.FC<DetailInspectorProps> = ({
     </aside>
   );
 };
+
+export const DetailInspector = React.memo(DetailInspectorInner);

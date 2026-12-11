@@ -1,4 +1,4 @@
-import type { Coord2D, LandmarkIconId } from "./types";
+import type { Coord2D, LandmarkIconId, StructureCategoryId } from "./types";
 
 export const LANDMARK_ICONS: { id: LandmarkIconId; label: string; glyph: string }[] = [
   { id: "pin", label: "Pin", glyph: "📍" },
@@ -14,6 +14,194 @@ export const LANDMARK_ICONS: { id: LandmarkIconId; label: string; glyph: string 
   { id: "tree", label: "Biome / Grove", glyph: "🌲" },
   { id: "star", label: "Point of Interest", glyph: "★" },
 ];
+
+export interface StructureCategoryMeta {
+  id: StructureCategoryId;
+  label: string;
+  shortLabel: string;
+  glyph: string;
+  color: string;
+  bgColor: string;
+  defaultEnabled: boolean;
+  landmarkIcon: LandmarkIconId;
+}
+
+export const STRUCTURE_CATEGORIES: StructureCategoryMeta[] = [
+  {
+    id: "village",
+    label: "Villages",
+    shortLabel: "Villages",
+    glyph: "🏘️",
+    color: "#fb923c",
+    bgColor: "#431407",
+    defaultEnabled: true,
+    landmarkIcon: "village",
+  },
+  {
+    id: "treasure",
+    label: "Buried Treasure",
+    shortLabel: "Treasure",
+    glyph: "📦",
+    color: "#facc15",
+    bgColor: "#422006",
+    defaultEnabled: true,
+    landmarkIcon: "chest",
+  },
+  {
+    id: "shipwreck",
+    label: "Shipwrecks",
+    shortLabel: "Shipwrecks",
+    glyph: "⚓",
+    color: "#38bdf8",
+    bgColor: "#0c4a6e",
+    defaultEnabled: true,
+    landmarkIcon: "chest",
+  },
+  {
+    id: "outpost",
+    label: "Pillager Outposts",
+    shortLabel: "Outposts",
+    glyph: "🏹",
+    color: "#cbd5e1",
+    bgColor: "#1e293b",
+    defaultEnabled: true,
+    landmarkIcon: "skull",
+  },
+  {
+    id: "ruined_portal",
+    label: "Ruined Portals",
+    shortLabel: "Portals",
+    glyph: "🌀",
+    color: "#c084fc",
+    bgColor: "#3b0764",
+    defaultEnabled: true,
+    landmarkIcon: "portal",
+  },
+  {
+    id: "temple",
+    label: "Temples, Huts & Igloos",
+    shortLabel: "Temples",
+    glyph: "🏛️",
+    color: "#eab308",
+    bgColor: "#3f2e05",
+    defaultEnabled: true,
+    landmarkIcon: "star",
+  },
+  {
+    id: "ocean",
+    label: "Ocean Monuments & Ruins",
+    shortLabel: "Ocean",
+    glyph: "🔱",
+    color: "#2dd4bf",
+    bgColor: "#042f2e",
+    defaultEnabled: true,
+    landmarkIcon: "gem",
+  },
+  {
+    id: "mansion",
+    label: "Woodland Mansions",
+    shortLabel: "Mansions",
+    glyph: "🏰",
+    color: "#f59e0b",
+    bgColor: "#451a03",
+    defaultEnabled: true,
+    landmarkIcon: "castle",
+  },
+  {
+    id: "ancient_city",
+    label: "Ancient Cities",
+    shortLabel: "Ancient",
+    glyph: "🕯️",
+    color: "#22d3ee",
+    bgColor: "#083344",
+    defaultEnabled: true,
+    landmarkIcon: "skull",
+  },
+  {
+    id: "trial_chambers",
+    label: "Trial Chambers",
+    shortLabel: "Trials",
+    glyph: "🗝️",
+    color: "#fb923c",
+    bgColor: "#431407",
+    defaultEnabled: true,
+    landmarkIcon: "skull",
+  },
+  {
+    id: "stronghold",
+    label: "Strongholds",
+    shortLabel: "Stronghold",
+    glyph: "👁️",
+    color: "#34d399",
+    bgColor: "#064e3b",
+    defaultEnabled: true,
+    landmarkIcon: "portal",
+  },
+  {
+    id: "mineshaft",
+    label: "Mineshafts",
+    shortLabel: "Mineshafts",
+    glyph: "🛤️",
+    color: "#a8a29e",
+    bgColor: "#1c1917",
+    defaultEnabled: false,
+    landmarkIcon: "pickaxe",
+  },
+  {
+    id: "spawner",
+    label: "Mob Spawners & Dungeons",
+    shortLabel: "Spawners",
+    glyph: "🦴",
+    color: "#fde047",
+    bgColor: "#292524",
+    defaultEnabled: false,
+    landmarkIcon: "skull",
+  },
+  {
+    id: "nether",
+    label: "Fortresses & Bastions",
+    shortLabel: "Nether",
+    glyph: "🔥",
+    color: "#f87171",
+    bgColor: "#450a0a",
+    defaultEnabled: true,
+    landmarkIcon: "castle",
+  },
+  {
+    id: "end_city",
+    label: "End Cities",
+    shortLabel: "End Cities",
+    glyph: "🔮",
+    color: "#e879f9",
+    bgColor: "#4a044e",
+    defaultEnabled: true,
+    landmarkIcon: "gem",
+  },
+  {
+    id: "modded",
+    label: "Modded & Custom Structures",
+    shortLabel: "Modded",
+    glyph: "✨",
+    color: "#f472b6",
+    bgColor: "#500724",
+    defaultEnabled: true,
+    landmarkIcon: "star",
+  },
+];
+
+export const STRUCTURE_META_BY_ID: Record<string, StructureCategoryMeta> =
+  Object.fromEntries(STRUCTURE_CATEGORIES.map((c) => [c.id, c]));
+
+export function getStructureMeta(category: string): StructureCategoryMeta {
+  return (
+    STRUCTURE_META_BY_ID[category] ??
+    STRUCTURE_META_BY_ID["modded"]
+  );
+}
+
+export const DEFAULT_ENABLED_STRUCTURE_CATEGORIES: Set<string> = new Set(
+  STRUCTURE_CATEGORIES.filter((c) => c.defaultEnabled).map((c) => c.id),
+);
 
 export const COLOR_PALETTE = [
   "#f59e0b", // Amber

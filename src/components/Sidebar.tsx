@@ -46,7 +46,7 @@ interface SidebarProps {
   onToast: (msg: string) => void;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+const SidebarInner: React.FC<SidebarProps> = ({
   world,
   atlas,
   activeDimensionId,
@@ -496,3 +496,5 @@ export const Sidebar: React.FC<SidebarProps> = ({
     </aside>
   );
 };
+
+export const Sidebar = React.memo(SidebarInner);

@@ -5,14 +5,15 @@ pub mod nbt;
 pub mod palette;
 pub mod renderer;
 pub mod settings;
+pub mod structures;
 
 use annotations::{
     export_atlas_to_file, import_atlas_from_file, load_world_atlas, save_png_data_url,
     save_world_atlas, WorldAtlasData,
 };
 use anvil::{
-    discover_local_worlds_with_custom, load_world_summary, parse_region_from_file, DiscoveredWorld,
-    ParsedRegion, WorldSummary,
+    discover_local_worlds_with_custom, load_world_summary, parse_region_from_file,
+    read_player_position, DiscoveredWorld, ParsedRegion, PlayerPosition, WorldSummary,
 };
 use demo_world::generate_demo_world;
 use renderer::{
@@ -24,8 +25,9 @@ use serde::Serialize;
 use settings::{
     add_custom_search_path, load_app_settings, remove_custom_search_path, AppSettings,
 };
+use structures::{scan_dimension_structures, DetectedStructure};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Response;
@@ -94,6 +96,8 @@ pub struct AppState {
     parsed_regions: Arc<Mutex<LruMap<RegionCoordKey, Arc<ParsedRegion>>>>,
     /// Tier 2: Rendered RGBA + surface hover metadata (160 tiles)
     rendered_tiles: Arc<Mutex<LruMap<RegionRenderKey, CachedRenderEntry>>>,
+    /// Cached structure scan results per dimension `region_dir`
+    structures_cache: Arc<Mutex<HashMap<String, Vec<DetectedStructure>>>>,
     /// Dedicated 16 MB-stack Rayon worker pool
     pub render_pool: Arc<rayon::ThreadPool>,
     /// Serializes region jobs onto `render_pool` so 1024 chunks saturate all cores cleanly
@@ -113,6 +117,7 @@ impl Default for AppState {
         Self {
             parsed_regions: Arc::new(Mutex::new(LruMap::new(40))),
             rendered_tiles: Arc::new(Mutex::new(LruMap::new(160))),
+            structures_cache: Arc::new(Mutex::new(HashMap::new())),
             render_pool: Arc::new(pool),
             render_gate: Arc::new(Mutex::new(())),
             latest_generation: Arc::new(AtomicU64::new(0)),
@@ -127,6 +132,9 @@ impl AppState {
         }
         if let Ok(mut r) = self.rendered_tiles.lock() {
             r.clear();
+        }
+        if let Ok(mut s) = self.structures_cache.lock() {
+            s.clear();
         }
     }
 }
@@ -168,6 +176,12 @@ fn remove_search_path(path: String) -> Result<DiscoveryBundle, String> {
     let settings = remove_custom_search_path(&path)?;
     let worlds = discover_local_worlds_with_custom(&settings.custom_search_paths);
     Ok(DiscoveryBundle { settings, worlds })
+}
+
+#[tauri::command]
+fn get_player_position(world_path: String) -> Option<PlayerPosition> {
+    let path = settings::expand_tilde(&world_path);
+    read_player_position(&path)
 }
 
 #[tauri::command]
@@ -388,6 +402,31 @@ async fn render_region_tile(
 }
 
 #[tauri::command]
+async fn scan_structures(
+    region_dir: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<DetectedStructure>, String> {
+    if let Ok(guard) = state.structures_cache.lock() {
+        if let Some(cached) = guard.get(&region_dir) {
+            return Ok(cached.clone());
+        }
+    }
+
+    let cache = Arc::clone(&state.structures_cache);
+    let pool = Arc::clone(&state.render_pool);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let found = pool.install(|| scan_dimension_structures(Path::new(&region_dir)))?;
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(region_dir, found.clone());
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|e| format!("Structure scanner worker error: {e}"))?
+}
+
+#[tauri::command]
 fn clear_tile_cache(state: State<'_, AppState>) -> Result<(), String> {
     state.clear_all_caches();
     Ok(())
@@ -507,11 +546,13 @@ pub fn run() {
             list_discovered_worlds,
             add_search_path,
             remove_search_path,
+            get_player_position,
             open_world,
             create_and_open_demo_world,
             set_render_generation,
             render_region_rgba,
             render_region_tile,
+            scan_structures,
             clear_tile_cache,
             inspect_block,
             save_atlas,

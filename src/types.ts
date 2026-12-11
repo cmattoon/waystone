@@ -12,6 +12,14 @@ export interface DimensionSummary {
   defaultMaxY: number;
 }
 
+export interface PlayerPosition {
+  x: number;
+  y: number;
+  z: number;
+  dimension: string;
+  yaw?: number | null;
+}
+
 export interface WorldSummary {
   path: string;
   folderName: string;
@@ -22,6 +30,7 @@ export interface WorldSummary {
   spawnX: number;
   spawnY: number;
   spawnZ: number;
+  player?: PlayerPosition | null;
   lastPlayed: number | null;
   gameType: number | null;
   iconDataUrl: string | null;
@@ -45,6 +54,34 @@ export interface AppSettings {
 export interface DiscoveryBundle {
   settings: AppSettings;
   worlds: DiscoveredWorld[];
+}
+
+export type StructureCategoryId =
+  | "village"
+  | "treasure"
+  | "shipwreck"
+  | "outpost"
+  | "ruined_portal"
+  | "temple"
+  | "ocean"
+  | "mansion"
+  | "ancient_city"
+  | "trial_chambers"
+  | "stronghold"
+  | "mineshaft"
+  | "spawner"
+  | "nether"
+  | "end_city"
+  | "modded";
+
+export interface DetectedStructure {
+  id: string;
+  structureId: string;
+  category: StructureCategoryId | string;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
 }
 
 export interface RenderSettings {

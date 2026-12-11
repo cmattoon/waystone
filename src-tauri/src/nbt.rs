@@ -72,6 +72,22 @@ impl NbtTag {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            NbtTag::Double(v) => Some(*v),
+            NbtTag::Float(v) => Some(*v as f64),
+            NbtTag::Byte(v) => Some(*v as f64),
+            NbtTag::Short(v) => Some(*v as f64),
+            NbtTag::Int(v) => Some(*v as f64),
+            NbtTag::Long(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        self.as_f64().map(|v| v as f32)
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         if let NbtTag::String(s) = self {
             Some(s.as_str())
@@ -451,6 +467,325 @@ impl<'a> FastReader<'a> {
         }
         Ok(NbtTag::Compound(map))
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct RawStructureHit {
+    pub structure_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub is_spawner: bool,
+}
+
+impl<'a> FastReader<'a> {
+    fn read_child_piece_bb(&mut self) -> Result<Option<[i32; 6]>, String> {
+        let mut bb: Option<[i32; 6]> = None;
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            let key_raw = self.read_str_raw()?;
+            if key_raw == b"BB" && entry_type == 11 {
+                let count = self.read_i32()?;
+                if count == 6 {
+                    bb = Some([
+                        self.read_i32()?,
+                        self.read_i32()?,
+                        self.read_i32()?,
+                        self.read_i32()?,
+                        self.read_i32()?,
+                        self.read_i32()?,
+                    ]);
+                } else if count > 0 {
+                    let _ = self.read_bytes((count as usize) * 4)?;
+                }
+            } else {
+                self.skip_payload(entry_type)?;
+            }
+        }
+        Ok(bb)
+    }
+
+    fn read_structure_start(
+        &mut self,
+        structure_key: String,
+        default_wx: i32,
+        default_wz: i32,
+    ) -> Result<Option<RawStructureHit>, String> {
+        let mut is_invalid = false;
+        let mut has_any_field = false;
+        let mut chunk_x: Option<i32> = None;
+        let mut chunk_z: Option<i32> = None;
+        let mut first_bb: Option<[i32; 6]> = None;
+        let mut piece_count = 0usize;
+
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            has_any_field = true;
+            let key_raw = self.read_str_raw()?;
+            match key_raw {
+                b"id" if entry_type == 8 => {
+                    let id_str = self.read_string()?;
+                    if id_str == "INVALID" || id_str.is_empty() {
+                        is_invalid = true;
+                    }
+                }
+                b"ChunkX" if entry_type == 3 => {
+                    chunk_x = Some(self.read_i32()?);
+                }
+                b"ChunkZ" if entry_type == 3 => {
+                    chunk_z = Some(self.read_i32()?);
+                }
+                b"Children" | b"children" if entry_type == 9 => {
+                    let elem_type = self.read_u8()?;
+                    let count = self.read_i32()?;
+                    if count > 0 {
+                        if elem_type == 10 {
+                            piece_count = count as usize;
+                            for _ in 0..(count as usize) {
+                                if let Some(bb) = self.read_child_piece_bb()? {
+                                    if first_bb.is_none() {
+                                        first_bb = Some(bb);
+                                    }
+                                }
+                            }
+                        } else {
+                            for _ in 0..(count as usize) {
+                                self.skip_payload(elem_type)?;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.skip_payload(entry_type)?;
+                }
+            }
+        }
+
+        if is_invalid || !has_any_field {
+            return Ok(None);
+        }
+        // Pre-1.18 sometimes wrote empty compounds without Children; require at least 1 piece if Children existed or valid id
+        if piece_count == 0 && first_bb.is_none() && chunk_x.is_none() {
+            return Ok(None);
+        }
+
+        let (x, y, z) = if let Some(bb) = first_bb {
+            (
+                (bb[0] + bb[3]) / 2,
+                (bb[1] + bb[4]) / 2,
+                (bb[2] + bb[5]) / 2,
+            )
+        } else {
+            (
+                chunk_x.map(|cx| cx * 16 + 8).unwrap_or(default_wx),
+                64,
+                chunk_z.map(|cz| cz * 16 + 8).unwrap_or(default_wz),
+            )
+        };
+
+        Ok(Some(RawStructureHit {
+            structure_id: structure_key,
+            x,
+            y,
+            z,
+            is_spawner: false,
+        }))
+    }
+
+    fn read_structures_compound(
+        &mut self,
+        default_wx: i32,
+        default_wz: i32,
+        out: &mut Vec<RawStructureHit>,
+    ) -> Result<(), String> {
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            let key_raw = self.read_str_raw()?;
+            if (key_raw == b"starts" || key_raw == b"Starts") && entry_type == 10 {
+                loop {
+                    let start_type = self.read_u8()?;
+                    if start_type == 0 {
+                        break;
+                    }
+                    let struct_key = self.read_string()?;
+                    if start_type == 10 {
+                        if let Some(hit) =
+                            self.read_structure_start(struct_key, default_wx, default_wz)?
+                        {
+                            out.push(hit);
+                        }
+                    } else {
+                        self.skip_payload(start_type)?;
+                    }
+                }
+            } else {
+                self.skip_payload(entry_type)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_spawn_data_mob_id(&mut self) -> Result<Option<String>, String> {
+        let mut mob_id: Option<String> = None;
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            let key_raw = self.read_str_raw()?;
+            match key_raw {
+                b"id" if entry_type == 8 => {
+                    mob_id = Some(self.read_string()?);
+                }
+                b"entity" if entry_type == 10 => {
+                    loop {
+                        let inner_type = self.read_u8()?;
+                        if inner_type == 0 {
+                            break;
+                        }
+                        let inner_key = self.read_str_raw()?;
+                        if inner_key == b"id" && inner_type == 8 {
+                            mob_id = Some(self.read_string()?);
+                        } else {
+                            self.skip_payload(inner_type)?;
+                        }
+                    }
+                }
+                _ => {
+                    self.skip_payload(entry_type)?;
+                }
+            }
+        }
+        Ok(mob_id)
+    }
+
+    fn read_block_entities_spawners(&mut self, out: &mut Vec<RawStructureHit>) -> Result<(), String> {
+        let elem_type = self.read_u8()?;
+        let count = self.read_i32()?;
+        if count <= 0 {
+            return Ok(());
+        }
+        if elem_type != 10 {
+            for _ in 0..(count as usize) {
+                self.skip_payload(elem_type)?;
+            }
+            return Ok(());
+        }
+
+        for _ in 0..(count as usize) {
+            let mut be_id: Option<String> = None;
+            let mut x: Option<i32> = None;
+            let mut y: Option<i32> = None;
+            let mut z: Option<i32> = None;
+            let mut mob_id: Option<String> = None;
+
+            loop {
+                let entry_type = self.read_u8()?;
+                if entry_type == 0 {
+                    break;
+                }
+                let key_raw = self.read_str_raw()?;
+                match key_raw {
+                    b"id" if entry_type == 8 => {
+                        be_id = Some(self.read_string()?);
+                    }
+                    b"x" if entry_type == 3 => {
+                        x = Some(self.read_i32()?);
+                    }
+                    b"y" if entry_type == 3 => {
+                        y = Some(self.read_i32()?);
+                    }
+                    b"z" if entry_type == 3 => {
+                        z = Some(self.read_i32()?);
+                    }
+                    b"EntityId" if entry_type == 8 => {
+                        mob_id = Some(self.read_string()?);
+                    }
+                    b"SpawnData" if entry_type == 10 => {
+                        if let Some(m) = self.read_spawn_data_mob_id()? {
+                            mob_id = Some(m);
+                        }
+                    }
+                    _ => {
+                        self.skip_payload(entry_type)?;
+                    }
+                }
+            }
+
+            if let (Some(id_str), Some(bx), Some(by), Some(bz)) = (be_id, x, y, z) {
+                let lower = id_str.to_ascii_lowercase();
+                if lower == "minecraft:mob_spawner" || lower == "mob_spawner" || lower == "mobspawner" {
+                    let mob = mob_id.unwrap_or_else(|| "minecraft:monster".to_string());
+                    out.push(RawStructureHit {
+                        structure_id: format!("spawner:{mob}"),
+                        x: bx,
+                        y: by,
+                        z: bz,
+                        is_spawner: true,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_chunk_structures_compound(
+        &mut self,
+        default_wx: i32,
+        default_wz: i32,
+        is_level_subcompound: bool,
+        out: &mut Vec<RawStructureHit>,
+    ) -> Result<(), String> {
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            let key_raw = self.read_str_raw()?;
+            match key_raw {
+                b"structures" | b"Structures" if entry_type == 10 => {
+                    self.read_structures_compound(default_wx, default_wz, out)?;
+                }
+                b"block_entities" | b"TileEntities" if entry_type == 9 => {
+                    self.read_block_entities_spawners(out)?;
+                }
+                b"Level" if !is_level_subcompound && entry_type == 10 => {
+                    self.scan_chunk_structures_compound(default_wx, default_wz, true, out)?;
+                }
+                _ => {
+                    // Instantly skip `sections`, `Heightmaps`, `Biomes`, `entities`, light arrays, etc.!
+                    self.skip_payload(entry_type)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ultra-fast zero-section chunk scanner that extracts only structure starts & mob spawners!
+pub fn parse_chunk_structures_slice(
+    bytes: &[u8],
+    default_wx: i32,
+    default_wz: i32,
+) -> Result<Vec<RawStructureHit>, String> {
+    let mut reader = FastReader::new(bytes);
+    let root_type = reader.read_u8()?;
+    if root_type != 10 {
+        return Ok(Vec::new());
+    }
+    let _root_name = reader.read_str_raw()?;
+    let mut out = Vec::new();
+    reader.scan_chunk_structures_compound(default_wx, default_wz, false, &mut out)?;
+    Ok(out)
 }
 
 pub fn parse_nbt_slice(bytes: &[u8]) -> Result<NbtTag, String> {

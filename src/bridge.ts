@@ -3,9 +3,11 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
   BlockInspectInfo,
+  DetectedStructure,
   DiscoveredWorld,
   DiscoveryBundle,
   OpenWorldResponse,
+  PlayerPosition,
   RenderedRegionTile,
   RenderSettings,
   WorldAtlasData,
@@ -329,6 +331,13 @@ function getBrowserDemoPayload(): OpenWorldResponse {
       spawnX: 16,
       spawnY: 72,
       spawnZ: 16,
+      player: {
+        x: 52,
+        y: 78,
+        z: -19,
+        dimension: "minecraft:overworld",
+        yaw: -145,
+      },
       lastPlayed: Date.now(),
       gameType: 0,
       iconDataUrl: null,
@@ -460,6 +469,115 @@ export const mapperApi = {
       return getBrowserDemoPayload();
     }
     return invoke<OpenWorldResponse>("create_and_open_demo_world");
+  },
+
+  async getPlayerPosition(worldPath: string): Promise<PlayerPosition | null> {
+    if (!isTauriRuntime()) {
+      return {
+        x: 52,
+        y: 78,
+        z: -18,
+        dimension: "minecraft:overworld",
+        yaw: -145,
+      };
+    }
+    return invoke<PlayerPosition | null>("get_player_position", { worldPath });
+  },
+
+  async scanStructures(regionDir: string): Promise<DetectedStructure[]> {
+    if (!isTauriRuntime()) {
+      if (regionDir.includes("DIM-1")) {
+        return [
+          {
+            id: "demo-bastion",
+            structureId: "minecraft:bastion_remnant",
+            category: "nether",
+            label: "Bastion Remnant",
+            x: 62,
+            y: 42,
+            z: 62,
+          },
+        ];
+      }
+      if (regionDir.includes("DIM1")) {
+        return [];
+      }
+      return [
+        {
+          id: "demo-village",
+          structureId: "minecraft:village_plains",
+          category: "village",
+          label: "Plains Village",
+          x: 18,
+          y: 72,
+          z: 18,
+        },
+        {
+          id: "demo-shipwreck",
+          structureId: "minecraft:shipwreck",
+          category: "shipwreck",
+          label: "Shipwreck",
+          x: -92,
+          y: 58,
+          z: 84,
+        },
+        {
+          id: "demo-treasure",
+          structureId: "minecraft:buried_treasure",
+          category: "treasure",
+          label: "Buried Treasure",
+          x: -58,
+          y: 63,
+          z: 36,
+        },
+        {
+          id: "demo-outpost",
+          structureId: "minecraft:pillager_outpost",
+          category: "outpost",
+          label: "Pillager Outpost",
+          x: 102,
+          y: 98,
+          z: -76,
+        },
+        {
+          id: "demo-pyramid",
+          structureId: "minecraft:desert_pyramid",
+          category: "temple",
+          label: "Desert Pyramid",
+          x: -122,
+          y: 68,
+          z: -74,
+        },
+        {
+          id: "demo-portal",
+          structureId: "minecraft:ruined_portal",
+          category: "ruined_portal",
+          label: "Ruined Portal",
+          x: 54,
+          y: 70,
+          z: 86,
+        },
+        {
+          id: "demo-ancient",
+          structureId: "minecraft:ancient_city",
+          category: "ancient_city",
+          label: "Ancient City",
+          x: 34,
+          y: 26,
+          z: 34,
+        },
+        {
+          id: "demo-spawner",
+          structureId: "spawner:minecraft:skeleton",
+          category: "spawner",
+          label: "Skeleton Spawner",
+          x: -26,
+          y: 42,
+          z: -42,
+        },
+      ];
+    }
+    return invoke<DetectedStructure[]>("scan_structures", { regionDir });
   },
 
   setRenderGeneration(generation: number): void {

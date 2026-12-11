@@ -2,15 +2,20 @@ use minecraft_mapper_lib::annotations::{
     export_atlas_to_file, import_atlas_from_file, load_world_atlas, save_world_atlas,
 };
 use minecraft_mapper_lib::anvil::{
-    discover_local_worlds, load_world_summary, parse_chunk_from_nbt,
+    discover_local_worlds, discover_local_worlds_with_custom, load_world_summary,
+    parse_chunk_from_nbt, parse_region_from_file, read_player_position,
 };
 use minecraft_mapper_lib::demo_world::generate_demo_world;
 use minecraft_mapper_lib::nbt::{
     encode_gzipped_nbt, encode_zlib_nbt, parse_maybe_gzipped_nbt, NbtTag,
 };
-use minecraft_mapper_lib::renderer::{render_region_file, RenderSettings};
+use minecraft_mapper_lib::renderer::{
+    render_parsed_region_rgba, render_region_file, RenderSettings,
+};
+use minecraft_mapper_lib::structures::scan_dimension_structures;
 use std::collections::HashMap;
 use std::fs;
+use std::time::Instant;
 use tempfile::tempdir;
 
 #[test]
@@ -246,6 +251,166 @@ fn test_local_worlds_readonly_smoke_if_available() {
             tile.non_empty_chunks > 0,
             "expected non_empty_chunks > 0 for world '{}' region r.{rx}.{rz}.mca",
             w.level_name
+        );
+    }
+}
+
+#[test]
+fn test_custom_search_folders_player_pos_structures_and_y_slice_perf() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .stack_size(16 * 1024 * 1024)
+        .build()
+        .unwrap();
+
+    // 1. Test Demo World player position + Structure Finder + Y-Slice speed!
+    let demo_dir = tempdir().expect("demo tempdir");
+    pool.install(|| generate_demo_world(demo_dir.path())).expect("generate demo");
+    let demo_summary = load_world_summary(demo_dir.path()).expect("demo summary");
+    let player = demo_summary.player.expect("demo player position should exist");
+    assert_eq!(player.x, 52);
+    assert_eq!(player.y, 78);
+    assert_eq!(player.z, -19);
+    assert_eq!(player.dimension, "minecraft:overworld");
+
+    let ow_structures = pool
+        .install(|| scan_dimension_structures(&demo_dir.path().join("region")))
+        .expect("scan demo structures");
+    assert!(
+        ow_structures.len() >= 8,
+        "expected >= 8 demo structures & spawners, got {}",
+        ow_structures.len()
+    );
+    assert!(ow_structures.iter().any(|s| s.category == "village"));
+    assert!(ow_structures.iter().any(|s| s.category == "treasure"));
+    assert!(ow_structures.iter().any(|s| s.category == "shipwreck"));
+    assert!(ow_structures.iter().any(|s| s.category == "outpost"));
+    assert!(ow_structures.iter().any(|s| s.category == "spawner"));
+
+    // 2. Test arbitrary nested CurseForge-like folder hierarchy discovery + playerdata/*.dat fallback
+    let custom_root = tempdir().expect("custom root");
+    let cf_world = custom_root
+        .path()
+        .join("Instances")
+        .join("my_modpack")
+        .join("saves")
+        .join("Modded Survival");
+    fs::create_dir_all(cf_world.join("region")).unwrap();
+    fs::create_dir_all(cf_world.join("playerdata")).unwrap();
+    fs::write(cf_world.join("region").join("r.0.0.mca"), vec![0u8; 8192]).unwrap();
+
+    let mut level_data = HashMap::new();
+    level_data.insert(
+        "LevelName".to_string(),
+        NbtTag::String("Modded Survival".to_string()),
+    );
+    let mut level_root = HashMap::new();
+    level_root.insert("Data".to_string(), NbtTag::Compound(level_data));
+    fs::write(
+        cf_world.join("level.dat"),
+        encode_gzipped_nbt("", &NbtTag::Compound(level_root)).unwrap(),
+    )
+    .unwrap();
+
+    // Write multiplayer / 26.x style `playerdata/<uuid>.dat`
+    let mut p_nbt = HashMap::new();
+    p_nbt.insert(
+        "Pos".to_string(),
+        NbtTag::List(vec![
+            NbtTag::Double(-340.2),
+            NbtTag::Double(69.0),
+            NbtTag::Double(912.8),
+        ]),
+    );
+    p_nbt.insert(
+        "Dimension".to_string(),
+        NbtTag::String("minecraft:the_nether".to_string()),
+    );
+    fs::write(
+        cf_world
+            .join("playerdata")
+            .join("00000000-0000-0000-0000-000000000001.dat"),
+        encode_gzipped_nbt("", &NbtTag::Compound(p_nbt)).unwrap(),
+    )
+    .unwrap();
+
+    let p_extracted = read_player_position(&cf_world).expect("playerdata fallback");
+    assert_eq!(p_extracted.x, -341);
+    assert_eq!(p_extracted.y, 69);
+    assert_eq!(p_extracted.z, 912);
+    assert_eq!(p_extracted.dimension, "minecraft:the_nether");
+
+    let discovered = discover_local_worlds_with_custom(&[custom_root
+        .path()
+        .to_string_lossy()
+        .into_owned()]);
+    assert!(
+        discovered.iter().any(|w| w.level_name == "Modded Survival"),
+        "expected Modded Survival in discovered worlds"
+    );
+
+    // 3. Real CurseForge save smoke + real Y-slice speed benchmark if present on this machine!
+    let cf_user_world = std::path::Path::new(
+        "/Users/cwm/Documents/curseforge/minecraft/Instances/wtf/saves/New World-7837371618019102945",
+    );
+    if cf_user_world.exists() {
+        let cf_summary = load_world_summary(cf_user_world).expect("load CurseForge world");
+        println!(
+            "Loaded CurseForge world '{}' (version={:?}, player={:?}, dims={})",
+            cf_summary.level_name,
+            cf_summary.version_name,
+            cf_summary.player,
+            cf_summary.dimensions.len()
+        );
+        let ow = &cf_summary.dimensions[0];
+        let t_scan = Instant::now();
+        let found_structs = pool
+            .install(|| scan_dimension_structures(std::path::Path::new(&ow.region_dir)))
+            .expect("scan CurseForge structures");
+        println!(
+            "Scanned {} regions -> found {} structures/spawners in {:?}",
+            ow.region_count,
+            found_structs.len(),
+            t_scan.elapsed()
+        );
+
+        let [rx, rz] = ow
+            .regions
+            .iter()
+            .copied()
+            .find(|&[x, z]| x == 0 && z == 0)
+            .unwrap_or(ow.regions[0]);
+        let mca_path = std::path::Path::new(&ow.region_dir).join(format!("r.{rx}.{rz}.mca"));
+
+        let t_parse = Instant::now();
+        let parsed = pool
+            .install(|| parse_region_from_file(&mca_path))
+            .expect("parse CurseForge region");
+        let parse_dur = t_parse.elapsed();
+
+        let t_slices = Instant::now();
+        for max_y in [320, 120, 80, 62, 48, 32, 16, 0, -32, -54] {
+            let (rgba, non_empty, _) = pool.install(|| {
+                render_parsed_region_rgba(
+                    &parsed,
+                    RenderSettings {
+                        max_y,
+                        cave_mode: max_y < 60,
+                        hillshade: true,
+                        water_depth: true,
+                        biome_shading: true,
+                    },
+                )
+            });
+            assert_eq!(rgba.len(), 512 * 512 * 4);
+            assert!(non_empty > 0);
+        }
+        let slices_dur = t_slices.elapsed();
+        println!(
+            "Region r.{rx}.{rz}.mca ({} chunks): initial parse = {:?}, 10 Y-slices = {:?} (avg {:?}/slice!)",
+            parsed.non_empty_chunks,
+            parse_dur,
+            slices_dur,
+            slices_dur / 10
         );
     }
 }

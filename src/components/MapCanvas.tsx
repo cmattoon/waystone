@@ -2,18 +2,23 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { mapperApi } from "../bridge";
 import {
   convertPortalCoords,
+  DEFAULT_ENABLED_STRUCTURE_CATEGORIES,
+  getStructureMeta,
   iconGlyph,
   polygonAreaBlocks,
   polygonCentroid,
   routeLengthBlocks,
+  STRUCTURE_CATEGORIES,
 } from "../constants";
 import type {
   BlockInspectInfo,
   CameraState,
   Coord2D,
+  DetectedStructure,
   DimensionSummary,
   Landmark,
   MapShape,
+  PlayerPosition,
   RenderSettings,
   ToolMode,
 } from "../types";
@@ -21,9 +26,17 @@ import type {
 interface MapCanvasProps {
   dimension: DimensionSummary;
   spawn: { x: number; y: number; z: number } | null;
+  player: PlayerPosition | null;
   camera: CameraState;
   onCameraChange: React.Dispatch<React.SetStateAction<CameraState>>;
   settings: RenderSettings;
+  showStructures: boolean;
+  structures: DetectedStructure[];
+  structuresLoading: boolean;
+  enabledStructureCategories: Set<string>;
+  onToggleStructureCategory: (catId: string) => void;
+  onSetAllStructureCategories: (mode: "all" | "major" | "none") => void;
+  onPromoteStructureToLandmark: (st: DetectedStructure) => void;
   showGrid: boolean;
   showLabels: boolean;
   toolMode: ToolMode;
@@ -53,16 +66,20 @@ interface ContextMenuState {
   surfaceY: number;
 }
 
-function decodeDataUrlToBitmap(dataUrl: string): Promise<ImageBitmap> {
-  const commaIdx = dataUrl.indexOf(",");
-  const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-  const binStr = atob(b64);
-  const bytes = new Uint8Array(binStr.length);
-  for (let i = 0; i < binStr.length; i++) {
-    bytes[i] = binStr.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: "image/png" });
-  return createImageBitmap(blob);
+interface ActiveStructurePopup {
+  structure: DetectedStructure;
+  screenX: number;
+  screenY: number;
+}
+
+function rgbaBytesToBitmap(rgba: Uint8ClampedArray): Promise<ImageBitmap> {
+  // Ensure clean ArrayBuffer backing for ImageData constructor
+  const clamped =
+    rgba.byteOffset === 0 && rgba.byteLength === 512 * 512 * 4
+      ? new Uint8ClampedArray(rgba.buffer as ArrayBuffer)
+      : new Uint8ClampedArray(rgba);
+  const imgData = new ImageData(clamped, 512, 512);
+  return createImageBitmap(imgData);
 }
 
 function pointToSegmentDist(p: Coord2D, a: Coord2D, b: Coord2D): number {
@@ -88,12 +105,22 @@ function pointInPolygon(p: Coord2D, poly: Coord2D[]): boolean {
   return inside;
 }
 
+const MAX_CACHED_BITMAPS = 180;
+
 export const MapCanvas: React.FC<MapCanvasProps> = ({
   dimension,
   spawn,
+  player,
   camera,
   onCameraChange,
   settings,
+  showStructures,
+  structures,
+  structuresLoading,
+  enabledStructureCategories,
+  onToggleStructureCategory,
+  onSetAllStructureCategories,
+  onPromoteStructureToLandmark,
   showGrid,
   showLabels,
   toolMode,
@@ -118,10 +145,20 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [viewport, setViewport] = useState({ width: 1000, height: 700 });
   const [cursorWorld, setCursorWorld] = useState<Coord2D | null>(null);
-  const [lastHoverY, setLastHoverY] = useState<number>(64);
+  const lastCursorBlockRef = useRef<string>("");
+  const lastInspectedBlockRef = useRef<string>("");
+  const lastHoverYRef = useRef<number>(64);
   const [measurePoints, setMeasurePoints] = useState<Coord2D[]>([]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [activeStructurePopup, setActiveStructurePopup] =
+    useState<ActiveStructurePopup | null>(null);
   const [renderTick, setRenderTick] = useState(0);
+
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
+
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
   // Fast region lookup set `"rx,rz"`
   const existingRegions = useMemo(() => {
@@ -132,11 +169,54 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     return s;
   }, [dimension]);
 
-  // Decoded ImageBitmap cache keyed by `${regionDir}|${cacheEpoch}|${settingsKey}|${rx},${rz}`
+  // Decoded ImageBitmap cache + per-coord double-buffer so Y-slicing never flickers!
   const settingsKey = `${settings.maxY}|${settings.caveMode ? 1 : 0}|${settings.hillshade ? 1 : 0}|${settings.waterDepth ? 1 : 0}|${settings.biomeShading ? 1 : 0}`;
   const tileBitmapsRef = useRef<Map<string, ImageBitmap>>(new Map());
+  const latestCoordBitmapsRef = useRef<Map<string, ImageBitmap>>(new Map());
   const inFlightKeysRef = useRef<Set<string>>(new Set());
   const failedKeysRef = useRef<Set<string>>(new Set());
+  const generationRef = useRef<number>(1);
+
+  // Advance generation whenever settings, dimension, or cacheEpoch changes so stale Rust renders abort!
+  useEffect(() => {
+    const nextGen = generationRef.current + 1;
+    generationRef.current = nextGen;
+    mapperApi.setRenderGeneration(nextGen);
+  }, [dimension.regionDir, settingsKey, cacheEpoch]);
+
+  // Close popup when dimension changes or structures hidden
+  useEffect(() => {
+    if (!showStructures) {
+      setActiveStructurePopup(null);
+    }
+  }, [showStructures, dimension.id]);
+
+  // Count structures per category for the Chunkbase-style filter bar
+  const structureCountsByCategory = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const st of structures) {
+      counts[st.category] = (counts[st.category] ?? 0) + 1;
+    }
+    return counts;
+  }, [structures]);
+
+  const visibleStructureCategories = useMemo(() => {
+    const isNether = dimension.id.endsWith("the_nether");
+    const isEnd = dimension.id.endsWith("the_end");
+    return STRUCTURE_CATEGORIES.filter((cat) => {
+      const count = structureCountsByCategory[cat.id] ?? 0;
+      if (count > 0) return true;
+      if (cat.id === "modded") return false;
+      if (isNether) return cat.id === "nether" || cat.id === "ruined_portal" || cat.id === "spawner";
+      if (isEnd) return cat.id === "end_city";
+      return cat.id !== "nether" && cat.id !== "end_city";
+    });
+  }, [dimension.id, structureCountsByCategory]);
+
+  const filteredStructures = useMemo(() => {
+    if (!showStructures) return [];
+    return structures.filter((s) => enabledStructureCategories.has(s.category));
+  }, [showStructures, structures, enabledStructureCategories]);
 
   // Drag state
   const dragRef = useRef<{
@@ -162,10 +242,24 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     }
   }, [toolMode]);
 
-  // Clear bitmap cache when manual reload epoch increments
+  // Clear bitmap caches when manual reload epoch increments
   useEffect(() => {
     if (cacheEpoch > 0) {
+      const closed = new Set<ImageBitmap>();
+      for (const bmp of tileBitmapsRef.current.values()) {
+        if (!closed.has(bmp)) {
+          closed.add(bmp);
+          bmp.close();
+        }
+      }
+      for (const bmp of latestCoordBitmapsRef.current.values()) {
+        if (!closed.has(bmp)) {
+          closed.add(bmp);
+          bmp.close();
+        }
+      }
       tileBitmapsRef.current.clear();
+      latestCoordBitmapsRef.current.clear();
       failedKeysRef.current.clear();
       setRenderTick((t) => t + 1);
     }
@@ -202,25 +296,32 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     [camera.x, camera.z, camera.zoom, viewport.width, viewport.height],
   );
 
+  // Quantize visible region bounds so panning within a region does NOT restart the tile streamer!
+  const halfW = viewport.width / 2 / camera.zoom;
+  const halfH = viewport.height / 2 / camera.zoom;
+  const streamMinRx = Math.floor((camera.x - halfW) / 512) - 1;
+  const streamMaxRx = Math.floor((camera.x + halfW) / 512) + 1;
+  const streamMinRz = Math.floor((camera.z - halfH) / 512) - 1;
+  const streamMaxRz = Math.floor((camera.z + halfH) / 512) + 1;
+  const visibleBoundsKey = `${streamMinRx},${streamMaxRx},${streamMinRz},${streamMaxRz}`;
+
   // Stream visible region tiles prioritized by distance to camera center
   useEffect(() => {
     let cancelled = false;
-    const halfW = viewport.width / 2 / camera.zoom;
-    const halfH = viewport.height / 2 / camera.zoom;
-    const minRx = Math.floor((camera.x - halfW) / 512) - 1;
-    const maxRx = Math.floor((camera.x + halfW) / 512) + 1;
-    const minRz = Math.floor((camera.z - halfH) / 512) - 1;
-    const maxRz = Math.floor((camera.z + halfH) / 512) + 1;
+    const activeGen = generationRef.current;
+    const camNow = cameraRef.current;
+    const activeSettings = settingsRef.current;
+
+    const [minRx, maxRx, minRz, maxRz] = visibleBoundsKey.split(",").map(Number);
 
     const needed: [number, number, number][] = [];
-    // If region count is modest (<= 64) or zoomed out, only iterate existing regions when smaller than bounding box!
     const bboxCount = (maxRx - minRx + 1) * (maxRz - minRz + 1);
     if (dimension.regions.length <= bboxCount) {
       for (const [rx, rz] of dimension.regions) {
         if (rx >= minRx && rx <= maxRx && rz >= minRz && rz <= maxRz) {
           const cx = rx * 512 + 256;
           const cz = rz * 512 + 256;
-          needed.push([rx, rz, Math.hypot(cx - camera.x, cz - camera.z)]);
+          needed.push([rx, rz, Math.hypot(cx - camNow.x, cz - camNow.z)]);
         }
       }
     } else {
@@ -229,7 +330,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
           if (existingRegions.has(`${rx},${rz}`)) {
             const cx = rx * 512 + 256;
             const cz = rz * 512 + 256;
-            needed.push([rx, rz, Math.hypot(cx - camera.x, cz - camera.z)]);
+            needed.push([rx, rz, Math.hypot(cx - camNow.x, cz - camNow.z)]);
           }
         }
       }
@@ -255,46 +356,94 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       return count;
     };
 
-    onLoadingProgressChange(
-      inFlightKeysRef.current.size + queue.length,
-      countLoadedForDim(),
-    );
-
+    onLoadingProgressChange(queue.length, countLoadedForDim());
     if (queue.length === 0) return;
 
-    const maxWorkers = 4;
+    const storeBitmapLru = (exactKey: string, coordKey: string, bmp: ImageBitmap) => {
+      const cache = tileBitmapsRef.current;
+      const latestMap = latestCoordBitmapsRef.current;
+
+      const prevLatest = latestMap.get(coordKey);
+      latestMap.set(coordKey, bmp);
+
+      cache.delete(exactKey);
+      cache.set(exactKey, bmp);
+
+      // Evict oldest bitmaps when exceeding cap, safely closing unused GPU textures
+      while (cache.size > MAX_CACHED_BITMAPS) {
+        const oldestKey = cache.keys().next().value;
+        if (!oldestKey) break;
+        const evicted = cache.get(oldestKey);
+        cache.delete(oldestKey);
+        if (evicted) {
+          let stillUsedInLatest = false;
+          for (const v of latestMap.values()) {
+            if (v === evicted) {
+              stillUsedInLatest = true;
+              break;
+            }
+          }
+          if (!stillUsedInLatest) {
+            evicted.close();
+          }
+        }
+      }
+
+      // If prevLatest is no longer in tileBitmapsRef either, close it
+      if (prevLatest && prevLatest !== bmp) {
+        let stillInTileCache = false;
+        for (const v of cache.values()) {
+          if (v === prevLatest) {
+            stillInTileCache = true;
+            break;
+          }
+        }
+        if (!stillInTileCache) {
+          prevLatest.close();
+        }
+      }
+    };
+
+    // 2 pipelined workers match the Rust Rayon gate cleanly without IPC queue buildup
+    const maxWorkers = 2;
     let cursor = 0;
 
     const pump = async () => {
       while (!cancelled && cursor < queue.length) {
+        if (activeGen < generationRef.current) break;
         const [rx, rz] = queue[cursor++];
         const key = `${prefix}${rx},${rz}`;
+        const coordKey = `${dimension.regionDir}|${rx},${rz}`;
+
         if (tileBitmapsRef.current.has(key) || inFlightKeysRef.current.has(key)) {
           continue;
         }
         inFlightKeysRef.current.add(key);
-        onLoadingProgressChange(
-          inFlightKeysRef.current.size + Math.max(0, queue.length - cursor),
-          countLoadedForDim(),
-        );
 
         try {
-          const rendered = await mapperApi.renderRegionTile(
+          const rgbaBytes = await mapperApi.renderRegionRgba(
             dimension.regionDir,
             rx,
             rz,
-            settings,
+            activeSettings,
+            activeGen,
           );
-          const bitmap = await decodeDataUrlToBitmap(rendered.imageDataUrl);
-          tileBitmapsRef.current.set(key, bitmap);
+          if (cancelled || activeGen < generationRef.current) {
+            continue;
+          }
+          const bitmap = await rgbaBytesToBitmap(rgbaBytes);
+          storeBitmapLru(key, coordKey, bitmap);
         } catch (err) {
-          console.error(`Failed rendering region r.${rx}.${rz}.mca:`, err);
-          failedKeysRef.current.add(key);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("STALE") && activeGen === generationRef.current) {
+            console.error(`Failed rendering region r.${rx}.${rz}.mca:`, err);
+            failedKeysRef.current.add(key);
+          }
         } finally {
           inFlightKeysRef.current.delete(key);
-          if (!cancelled) {
+          if (!cancelled && activeGen === generationRef.current) {
             onLoadingProgressChange(
-              inFlightKeysRef.current.size + Math.max(0, queue.length - cursor),
+              Math.max(0, queue.length - cursor),
               countLoadedForDim(),
             );
             setRenderTick((t) => t + 1);
@@ -311,29 +460,30 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       cancelled = true;
     };
   }, [
-    camera.x,
-    camera.z,
-    camera.zoom,
-    viewport.width,
-    viewport.height,
+    visibleBoundsKey,
     dimension,
     existingRegions,
-    settings,
     settingsKey,
     cacheEpoch,
     onLoadingProgressChange,
   ]);
 
-  // Throttled live hover block/biome inspection
+  // Throttled live hover block/biome inspection (skips duplicate block coords & active drag!)
   const inspectTimerRef = useRef<number | null>(null);
   const triggerInspect = useCallback(
     (wx: number, wz: number) => {
+      const bx = Math.floor(wx);
+      const bz = Math.floor(wz);
+      const blockKey = `${dimension.regionDir}|${settingsKey}|${bx},${bz}`;
+      if (blockKey === lastInspectedBlockRef.current) {
+        return;
+      }
+
       if (inspectTimerRef.current !== null) {
         window.clearTimeout(inspectTimerRef.current);
       }
       inspectTimerRef.current = window.setTimeout(async () => {
-        const bx = Math.floor(wx);
-        const bz = Math.floor(wz);
+        lastInspectedBlockRef.current = blockKey;
         const rx = Math.floor(bx / 512);
         const rz = Math.floor(bz / 512);
         if (!existingRegions.has(`${rx},${rz}`)) {
@@ -356,18 +506,18 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
             dimension.regionDir,
             bx,
             bz,
-            settings,
+            settingsRef.current,
           );
           if (info.y !== null) {
-            setLastHoverY(info.y);
+            lastHoverYRef.current = info.y;
           }
           onHoverInspect(info);
         } catch {
           // ignore transient errors
         }
-      }, 24);
+      }, 42);
     },
-    [dimension.regionDir, existingRegions, onHoverInspect, settings],
+    [dimension.regionDir, existingRegions, onHoverInspect, settingsKey],
   );
 
   // Main 60fps Canvas Render Effect
@@ -389,18 +539,18 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     ctx.save();
     ctx.scale(dpr, dpr);
 
-    // 1. Dark cartographic void background with subtle grid texture
+    // 1. Dark cartographic void background
     ctx.fillStyle = "#0b101b";
     ctx.fillRect(0, 0, viewport.width, viewport.height);
 
-    const halfW = viewport.width / 2 / camera.zoom;
-    const halfH = viewport.height / 2 / camera.zoom;
-    const minRx = Math.floor((camera.x - halfW) / 512);
-    const maxRx = Math.floor((camera.x + halfW) / 512);
-    const minRz = Math.floor((camera.z - halfH) / 512);
-    const maxRz = Math.floor((camera.z + halfH) / 512);
+    const vHalfW = viewport.width / 2 / camera.zoom;
+    const vHalfH = viewport.height / 2 / camera.zoom;
+    const minRx = Math.floor((camera.x - vHalfW) / 512);
+    const maxRx = Math.floor((camera.x + vHalfW) / 512);
+    const minRz = Math.floor((camera.z - vHalfH) / 512);
+    const maxRz = Math.floor((camera.z + vHalfH) / 512);
 
-    // Pixel-crisp block rendering when zoomed >= 1.5 px/block (uNmINeD signature look!)
+    // Pixel-crisp block rendering when zoomed >= 1.5 px/block
     ctx.imageSmoothingEnabled = camera.zoom < 1.5;
     if (camera.zoom < 1.5) {
       ctx.imageSmoothingQuality = "high";
@@ -408,7 +558,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
     const prefix = `${dimension.regionDir}|${cacheEpoch}|${settingsKey}|`;
 
-    // 2. Draw Region Tiles (and subtle placeholder boxes for pending regions)
+    // 2. Draw Region Tiles (with seamless double-buffer fallback during Y-slicing!)
     for (let rz = minRz; rz <= maxRz; rz++) {
       for (let rx = minRx; rx <= maxRx; rx++) {
         if (!existingRegions.has(`${rx},${rz}`)) continue;
@@ -416,9 +566,12 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         const sizePx = 512 * camera.zoom;
 
         const key = `${prefix}${rx},${rz}`;
-        const bmp = tileBitmapsRef.current.get(key);
+        const coordKey = `${dimension.regionDir}|${rx},${rz}`;
+        const bmp =
+          tileBitmapsRef.current.get(key) ??
+          latestCoordBitmapsRef.current.get(coordKey);
+
         if (bmp) {
-          // Slight overlap rounding prevents hairline seam artifacts at fractional zooms
           ctx.drawImage(
             bmp,
             Math.floor(sx),
@@ -451,12 +604,11 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
     // 3. Optional Chunk & Region Grid Overlay
     if (showGrid) {
-      // Chunk grid (16x16) when zoomed in enough
       if (camera.zoom >= 1.25) {
-        const startChunkX = Math.floor((camera.x - halfW) / 16) * 16;
-        const endChunkX = Math.ceil((camera.x + halfW) / 16) * 16;
-        const startChunkZ = Math.floor((camera.z - halfH) / 16) * 16;
-        const endChunkZ = Math.ceil((camera.z + halfH) / 16) * 16;
+        const startChunkX = Math.floor((camera.x - vHalfW) / 16) * 16;
+        const endChunkX = Math.ceil((camera.x + vHalfW) / 16) * 16;
+        const startChunkZ = Math.floor((camera.z - vHalfH) / 16) * 16;
+        const endChunkZ = Math.ceil((camera.z + vHalfH) / 16) * 16;
 
         ctx.strokeStyle = "rgba(255, 255, 255, 0.10)";
         ctx.lineWidth = 1;
@@ -476,7 +628,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Region grid (512x512)
       ctx.strokeStyle = "rgba(56, 189, 248, 0.32)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -513,7 +664,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       (s) => s.dimension === dimension.id && s.visible && s.points.length >= 2,
     );
 
-    // Draw Regions first (below routes & pins)
     for (const shape of dimShapes) {
       if (shape.kind !== "region" || shape.points.length < 3) continue;
       const isSelected = shape.id === selectedShapeId;
@@ -556,7 +706,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw Routes (polylines with distance label)
     for (const shape of dimShapes) {
       if (shape.kind !== "route") continue;
       const isSelected = shape.id === selectedShapeId;
@@ -567,7 +716,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         if (idx === 0) ctx.moveTo(sx, sy);
         else ctx.lineTo(sx, sy);
       });
-      // Dark casing for crisp legibility over bright snow/sand
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
       ctx.strokeStyle = "rgba(15, 23, 42, 0.85)";
@@ -580,7 +728,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Vertex dots
       for (const pt of shape.points) {
         const { sx, sy } = worldToScreen(pt.x + 0.5, pt.z + 0.5);
         ctx.fillStyle = shape.color;
@@ -613,7 +760,68 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 5. Draft Route / Region Preview
+    // 5. Structure Finder Overlay (Chunkbase-style square badges!)
+    if (showStructures && filteredStructures.length > 0) {
+      ctx.save();
+      const boxSize = 23;
+      const halfBox = boxSize / 2;
+
+      for (const st of filteredStructures) {
+        const { sx, sy } = worldToScreen(st.x + 0.5, st.z + 0.5);
+        if (
+          sx < -32 ||
+          sx > viewport.width + 32 ||
+          sy < -32 ||
+          sy > viewport.height + 32
+        ) {
+          continue;
+        }
+        const meta = getStructureMeta(st.category);
+        const isSelected = activeStructurePopup?.structure.id === st.id;
+
+        // Outer shadow + square badge
+        ctx.fillStyle = "rgba(2, 6, 23, 0.85)";
+        ctx.beginPath();
+        ctx.roundRect(
+          sx - halfBox - 1,
+          sy - halfBox - 1,
+          boxSize + 2,
+          boxSize + 2,
+          5,
+        );
+        ctx.fill();
+
+        ctx.fillStyle = meta.bgColor;
+        ctx.beginPath();
+        ctx.roundRect(sx - halfBox, sy - halfBox, boxSize, boxSize, 4);
+        ctx.fill();
+
+        ctx.strokeStyle = isSelected ? "#ffffff" : meta.color;
+        ctx.lineWidth = isSelected ? 2.4 : 1.6;
+        ctx.stroke();
+
+        ctx.font = "13px system-ui, Apple Color Emoji, Segoe UI Emoji, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(meta.glyph, sx, sy + 0.5);
+
+        if (isSelected || (showLabels && camera.zoom >= 1.5)) {
+          const lbl = st.label;
+          ctx.font = "600 10px Inter, system-ui, sans-serif";
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+          ctx.beginPath();
+          ctx.roundRect(sx - tw / 2 - 5, sy + halfBox + 3, tw + 10, 16, 4);
+          ctx.fill();
+          ctx.fillStyle = "#e2e8f0";
+          ctx.fillText(lbl, sx, sy + halfBox + 11);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 6. Draft Route / Region Preview
     if ((toolMode === "route" || toolMode === "region") && draftPoints.length > 0) {
       ctx.save();
       const previewPts = cursorWorld ? [...draftPoints, cursorWorld] : draftPoints;
@@ -643,7 +851,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 6. Ruler / Distance Measurement Tool
+    // 7. Ruler / Distance Measurement Tool
     if (toolMode === "measure" && measurePoints.length > 0) {
       const p1 = measurePoints[0];
       const p2 = measurePoints[1] ?? cursorWorld;
@@ -691,7 +899,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       }
     }
 
-    // 7. World Spawn Marker (Overworld)
+    // 8. World Spawn Marker (Overworld)
     if (spawn && dimension.id === "minecraft:overworld") {
       const { sx, sy } = worldToScreen(spawn.x + 0.5, spawn.z + 0.5);
       ctx.save();
@@ -718,7 +926,65 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 8. Point Landmarks (Waypoints & Linked Portals)
+    // 9. Player Position Marker (with live heading arrow if yaw is present!)
+    if (player && player.dimension === dimension.id) {
+      const { sx, sy } = worldToScreen(player.x + 0.5, player.z + 0.5);
+      ctx.save();
+
+      // Pulse halo
+      ctx.fillStyle = "rgba(16, 185, 129, 0.28)";
+      ctx.beginPath();
+      ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.translate(sx, sy);
+      if (typeof player.yaw === "number" && Number.isFinite(player.yaw)) {
+        // Minecraft yaw 0 = +Z (south), 90 = -X (west), 180 = -Z (north), -90 = +X (east)
+        const rad = ((player.yaw + 180) * Math.PI) / 180;
+        ctx.rotate(rad);
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.lineTo(7, 8);
+        ctx.lineTo(0, 4.5);
+        ctx.lineTo(-7, 8);
+        ctx.closePath();
+        ctx.fillStyle = "#10b981";
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(0, 0, 7, 0, Math.PI * 2);
+        ctx.fillStyle = "#10b981";
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (showLabels) {
+        ctx.save();
+        const pLabel = "Player";
+        ctx.font = "700 10.5px Inter, system-ui, sans-serif";
+        const tw = ctx.measureText(pLabel).width;
+        ctx.fillStyle = "rgba(6, 78, 59, 0.92)";
+        ctx.beginPath();
+        ctx.roundRect(sx - tw / 2 - 6, sy - 27, tw + 12, 16, 4);
+        ctx.fill();
+        ctx.strokeStyle = "#34d399";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#ecfdf5";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(pLabel, sx, sy - 19);
+        ctx.restore();
+      }
+    }
+
+    // 10. Point Landmarks (Waypoints & Linked Portals)
     const dimLandmarks = landmarks.filter(
       (lm) => lm.dimension === dimension.id && lm.visible,
     );
@@ -738,7 +1004,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
       ctx.save();
 
-      // Linked portal halo
       if (isPortalLinked) {
         ctx.strokeStyle = "rgba(192, 132, 252, 0.65)";
         ctx.lineWidth = 2;
@@ -747,7 +1012,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Selection ring
       if (isSelected) {
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 2.5;
@@ -756,7 +1020,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         ctx.stroke();
       }
 
-      // Teardrop pin body pointing directly to exact block (sx, sy)
       ctx.fillStyle = lm.color || "#f59e0b";
       ctx.strokeStyle = "#0f172a";
       ctx.lineWidth = 2;
@@ -768,13 +1031,11 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.fill();
       ctx.stroke();
 
-      // Glyph inside pin head
       ctx.font = "12px system-ui, Apple Color Emoji, Segoe UI Emoji, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(iconGlyph(lm.icon), sx, sy - 15);
 
-      // Label pill
       if (showLabels || isSelected) {
         const label = lm.title;
         ctx.font = `${isSelected ? 700 : 600} 11px Inter, system-ui, sans-serif`;
@@ -802,7 +1063,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 9. Hovered Block Highlight Square when zoomed in
+    // 11. Hovered Block Highlight Square when zoomed in
     if (cursorWorld && camera.zoom >= 3) {
       const bx = Math.floor(cursorWorld.x);
       const bz = Math.floor(cursorWorld.z);
@@ -820,6 +1081,9 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     existingRegions,
     settingsKey,
     cacheEpoch,
+    showStructures,
+    filteredStructures,
+    activeStructurePopup,
     showGrid,
     showLabels,
     shapes,
@@ -831,6 +1095,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     measurePoints,
     cursorWorld,
     spawn,
+    player,
     worldToScreen,
     canvasRefOut,
     renderTick,
@@ -840,6 +1105,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     setContextMenu(null);
+    setActiveStructurePopup(null);
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -856,7 +1122,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (e.button === 2) return; // handled by context menu
+    if (e.button === 2) return;
     setContextMenu(null);
 
     if (e.button === 0 || e.button === 1) {
@@ -875,9 +1141,6 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const w = screenToWorld(sx, sy);
-    setCursorWorld(w);
-    triggerInspect(w.x, w.z);
 
     if (dragRef.current.active) {
       const dx = e.clientX - dragRef.current.startScreenX;
@@ -886,13 +1149,35 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         dragRef.current.moved = true;
       }
       if (dragRef.current.moved) {
+        if (activeStructurePopup) setActiveStructurePopup(null);
         onCameraChange((prev) => ({
           ...prev,
           x: dragRef.current.startCamX - dx / prev.zoom,
           z: dragRef.current.startCamZ - dy / prev.zoom,
         }));
+        return;
       }
     }
+
+    const w = screenToWorld(sx, sy);
+
+    // Only update React cursorWorld state when rubber-banding or zoomed in >= 3x on a new block!
+    const needsLiveCursor =
+      toolMode === "route" || toolMode === "region" || toolMode === "measure";
+    if (needsLiveCursor) {
+      setCursorWorld(w);
+    } else if (camera.zoom >= 3) {
+      const bKey = `${Math.floor(w.x)},${Math.floor(w.z)}`;
+      if (bKey !== lastCursorBlockRef.current) {
+        lastCursorBlockRef.current = bKey;
+        setCursorWorld(w);
+      }
+    } else if (cursorWorld !== null) {
+      lastCursorBlockRef.current = "";
+      setCursorWorld(null);
+    }
+
+    triggerInspect(w.x, w.z);
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -909,7 +1194,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     const bz = Math.floor(w.z);
 
     if (toolMode === "pin") {
-      onCreateLandmarkAt(bx, lastHoverY, bz);
+      onCreateLandmarkAt(bx, lastHoverYRef.current, bz);
       return;
     }
 
@@ -919,11 +1204,13 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     }
 
     if (toolMode === "measure") {
-      setMeasurePoints((prev) => (prev.length >= 2 ? [{ x: bx, z: bz }] : [...prev, { x: bx, z: bz }]));
+      setMeasurePoints((prev) =>
+        prev.length >= 2 ? [{ x: bx, z: bz }] : [...prev, { x: bx, z: bz }],
+      );
       return;
     }
 
-    // In Pan mode: check hit against visible Landmarks first, then Routes, then Regions
+    // In Pan mode: check Landmarks first, then Structure Finder badges, then Routes, then Regions
     const dimLandmarks = landmarks.filter(
       (lm) => lm.dimension === dimension.id && lm.visible,
     );
@@ -931,10 +1218,28 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       const lm = dimLandmarks[i];
       const pos = worldToScreen(lm.x + 0.5, lm.z + 0.5);
       if (Math.hypot(sx - pos.sx, sy - (pos.sy - 13)) <= 16) {
+        setActiveStructurePopup(null);
         onSelectLandmark(lm.id);
         return;
       }
     }
+
+    if (showStructures && filteredStructures.length > 0) {
+      for (let i = filteredStructures.length - 1; i >= 0; i--) {
+        const st = filteredStructures[i];
+        const pos = worldToScreen(st.x + 0.5, st.z + 0.5);
+        if (Math.abs(sx - pos.sx) <= 13 && Math.abs(sy - pos.sy) <= 13) {
+          setActiveStructurePopup({
+            structure: st,
+            screenX: pos.sx,
+            screenY: pos.sy,
+          });
+          return;
+        }
+      }
+    }
+
+    setActiveStructurePopup(null);
 
     const hitToleranceWorld = 9 / camera.zoom;
     const dimShapes = shapes.filter(
@@ -977,6 +1282,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
 
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    setActiveStructurePopup(null);
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -986,7 +1292,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       screenY: sy,
       worldX: Math.floor(w.x),
       worldZ: Math.floor(w.z),
-      surfaceY: lastHoverY,
+      surfaceY: lastHoverYRef.current,
     });
   };
 
@@ -1008,9 +1314,143 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         onMouseLeave={() => onHoverInspect(null)}
       />
 
+      {/* Chunkbase-Style Toggleable Structure Filter Bar */}
+      {showStructures && (
+        <div className="structure-filter-bar">
+          <div className="structure-bar-summary">
+            <strong>
+              {structuresLoading
+                ? "Scanning .mca chunks…"
+                : `${filteredStructures.length} / ${structures.length} structures`}
+            </strong>
+            <div className="structure-bar-presets">
+              <button
+                type="button"
+                className="btn-tiny"
+                onClick={() => onSetAllStructureCategories("major")}
+                title="Enable major surface & rare structures (hide noisy mineshafts/spawners)"
+              >
+                Major
+              </button>
+              <button
+                type="button"
+                className="btn-tiny"
+                onClick={() => onSetAllStructureCategories("all")}
+                title="Show all structure & spawner types"
+              >
+                All
+              </button>
+              <button
+                type="button"
+                className="btn-tiny"
+                onClick={() => onSetAllStructureCategories("none")}
+                title="Uncheck all categories"
+              >
+                None
+              </button>
+            </div>
+          </div>
+
+          <div className="structure-tile-strip">
+            {visibleStructureCategories.map((cat) => {
+              const enabled = enabledStructureCategories.has(cat.id);
+              const count = structureCountsByCategory[cat.id] ?? 0;
+              const isNoisyDefaultOff = !DEFAULT_ENABLED_STRUCTURE_CATEGORIES.has(
+                cat.id,
+              );
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  className={`structure-filter-tile ${enabled ? "active" : ""}`}
+                  style={
+                    enabled
+                      ? {
+                          borderColor: cat.color,
+                          backgroundColor: `${cat.bgColor}ee`,
+                        }
+                      : undefined
+                  }
+                  onClick={() => onToggleStructureCategory(cat.id)}
+                  title={`${cat.label} (${count} found in explored chunks)${isNoisyDefaultOff ? " — click to toggle" : ""}`}
+                >
+                  <span className="sf-glyph">{cat.glyph}</span>
+                  <span className="sf-name">{cat.shortLabel}</span>
+                  <span className="sf-count">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Floating Structure Click Card */}
+      {activeStructurePopup && (
+        <div
+          className="structure-popup-card"
+          style={{
+            left: Math.max(
+              12,
+              Math.min(activeStructurePopup.screenX - 115, viewport.width - 245),
+            ),
+            top: Math.max(
+              58,
+              Math.min(activeStructurePopup.screenY + 16, viewport.height - 155),
+            ),
+          }}
+        >
+          <div className="sp-header">
+            <span>
+              {getStructureMeta(activeStructurePopup.structure.category).glyph}{" "}
+              <strong>{activeStructurePopup.structure.label}</strong>
+            </span>
+            <button
+              type="button"
+              className="sp-close"
+              onClick={() => setActiveStructurePopup(null)}
+            >
+              ×
+            </button>
+          </div>
+          <div className="sp-coords">
+            X {activeStructurePopup.structure.x}, Y{" "}
+            {activeStructurePopup.structure.y}, Z{" "}
+            {activeStructurePopup.structure.z}
+          </div>
+          <div className="sp-id">{activeStructurePopup.structure.structureId}</div>
+          <div className="sp-actions">
+            <button
+              type="button"
+              className="btn-xs"
+              onClick={() => {
+                const s = activeStructurePopup.structure;
+                const cmd = `/tp @s ${s.x} ${s.y} ${s.z}`;
+                void navigator.clipboard?.writeText(cmd);
+                onToast(`Copied: ${cmd}`);
+              }}
+            >
+              📋 Copy /tp
+            </button>
+            <button
+              type="button"
+              className="btn-xs primary"
+              onClick={() => {
+                onPromoteStructureToLandmark(activeStructurePopup.structure);
+                setActiveStructurePopup(null);
+              }}
+            >
+              📍 Save as Pin
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Floating Banner while Drawing Routes / Regions */}
       {(toolMode === "route" || toolMode === "region") && (
-        <div className="draft-banner">
+        <div
+          className="draft-banner"
+          style={showStructures ? { top: 64 } : undefined}
+        >
           <span>
             {toolMode === "route" ? "Drawing Route" : "Drawing Region"} •{" "}
             <strong>{draftPoints.length}</strong>{" "}
