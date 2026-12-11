@@ -18,7 +18,8 @@ Build
      $ npm run tauri build
 
 
-# Run the Rust test suite (NBT, 1.12–26.x chunks, Y-slicer, Nether roof cutaway & sidecar JSON)
+Tests
+-----
 
     $ cargo test --manifest-path src-tauri/Cargo.toml
 

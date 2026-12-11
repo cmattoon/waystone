@@ -1,0 +1,203 @@
+name: Release Waystone Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  # 1. Verify tests & create a single Draft GitHub Release so matrix jobs don't race
+  prepare-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag & semantic version
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${VERSION}" == *"-"* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies & verify TypeScript/Vite build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit & Anvil integration tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Create or ensure Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; reusing it."
+          else
+            cat <<EOF > release-notes.md
+          ### Downloads
+          - **macOS (Apple Silicon & Intel Universal)**: \`Waystone_${VER}_universal.dmg\`
+          - **Windows (64-bit)**: \`Waystone_${VER}_x64-setup.exe\` (or \`.msi\`)
+          - **Linux (x64)**: \`.AppImage\`, \`.deb\`, or \`.rpm\`
+
+          > **macOS First-Launch Note:** Because community builds are not notarized with a paid Apple Developer ID, if macOS says *Waystone* cannot be opened on first launch, run:
+          > \`xattr -cr /Applications/Waystone.app\`
+          EOF
+            sed -i 's/^          //' release-notes.md
+            gh release create "${TAG}" \
+              --draft \
+              --generate-notes \
+              --title "Waystone ${TAG}" \
+              --notes-file release-notes.md
+          fi
+
+  # 2. Build native installers across macOS (Universal), Windows (x64), and Linux (x64)
+  build-tauri:
+    needs: prepare-release
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-latest
+            args: --target universal-apple-darwin
+          - name: windows-x64
+            os: windows-latest
+            args: ""
+          - name: linux-x64
+            os: ubuntu-22.04
+            args: ""
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag_name }}
+
+      - name: Sync version from Git tag (${{ needs.prepare-release.outputs.version }})
+        shell: bash
+        env:
+          PKG_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.PKG_VERSION;
+            if (/^\d+\.\d+\.\d+/.test(ver)) {
+              for (const file of ["package.json", "src-tauri/tauri.conf.json"]) {
+                const json = JSON.parse(fs.readFileSync(file, "utf8"));
+                json.version = ver;
+                fs.writeFileSync(file, JSON.stringify(json, null, 2) + "\n");
+              }
+              let cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+              cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${ver}"`);
+              fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+            }
+          '
+
+      - name: Install Linux dependencies (Ubuntu 22.04 for broad glibc compatibility)
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build & upload Tauri bundles to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Ad-hoc sign macOS bundle when Apple Developer certificates aren't configured
+          APPLE_SIGNING_IDENTITY: "-"
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag_name }}
+          releaseName: "Waystone ${{ needs.prepare-release.outputs.tag_name }}"
+          releaseDraft: true
+          prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}
+          args: ${{ matrix.args }}
+
+  # 3. Publish the GitHub Release atomically once all OS installers are uploaded
+  publish-release:
+    needs: [prepare-release, build-tauri]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
+        run: |
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            gh release edit "${TAG}" --draft=false --prerelease
+          else
+            gh release edit "${TAG}" --draft=false --latest
+          fi
