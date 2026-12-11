@@ -250,6 +250,9 @@ pub fn block_visual(raw_name: &str, snow_covered_hint: bool) -> BlockVisual {
             BlockVisual::solid(108, 109, 102)
         }
         "calcite" => BlockVisual::solid(223, 224, 220),
+        "cinnabar" | "polished_cinnabar" | "cinnabar_bricks" | "chiseled_cinnabar" => {
+            BlockVisual::solid(184, 62, 51)
+        }
         "dripstone_block" | "pointed_dripstone" => BlockVisual::solid(134, 107, 92),
         "amethyst_block" | "budding_amethyst" | "amethyst_cluster" => {
             BlockVisual::solid(133, 97, 191)

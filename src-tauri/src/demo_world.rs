@@ -1,10 +1,10 @@
-use crate::annotations::{ save_world_atlas, Coord2D, Landmark, MapShape, WorldAtlasData };
+use crate::annotations::{save_world_atlas, Coord2D, Landmark, MapShape, WorldAtlasData};
 use crate::nbt::{encode_gzipped_nbt, encode_zlib_nbt, NbtTag};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-fn pack_padded_block_states(indices: &[u16; 4096], palette_len: usize) -> Vec<i64> {
+fn pack_padded_block_states(indices: &[u16], palette_len: usize) -> Vec<i64> {
     if palette_len <= 1 {
         return Vec::new();
     }
@@ -21,14 +21,10 @@ fn pack_padded_block_states(indices: &[u16; 4096], palette_len: usize) -> Vec<i6
     longs.into_iter().map(|u| u as i64).collect()
 }
 
-fn build_section_nbt(
-    sec_y: i32,
-    blocks: &[&str; 4096],
-    biome: &str,
-) -> NbtTag {
+fn build_section_nbt(sec_y: i32, blocks: &[&str], biome: &str) -> NbtTag {
     let mut pal_map: HashMap<&str, u16> = HashMap::new();
     let mut pal_tags: Vec<NbtTag> = Vec::new();
-    let mut indices = [0u16; 4096];
+    let mut indices = vec![0u16; 4096];
 
     for (i, &b) in blocks.iter().enumerate() {
         let id = if let Some(&existing) = pal_map.get(b) {
@@ -72,7 +68,7 @@ fn write_mca_file(path: &Path, chunks: Vec<(usize, usize, NbtTag)>) -> Result<()
 
     for (cx, cz, chunk_nbt) in chunks {
         let compressed = encode_zlib_nbt("", &chunk_nbt)?;
-        let exact_len = compressed.len() + 1; // +1 for compression byte (2 = zlib)
+        let exact_len = compressed.len() + 1;
         let total_bytes = exact_len + 4;
         let sectors = total_bytes.div_ceil(4096);
 
@@ -83,7 +79,7 @@ fn write_mca_file(path: &Path, chunks: Vec<(usize, usize, NbtTag)>) -> Result<()
         header_locs[idx + 3] = (sectors.min(255)) as u8;
 
         body.extend_from_slice(&(exact_len as u32).to_be_bytes());
-        body.push(2u8); // Zlib compression
+        body.push(2u8);
         body.extend_from_slice(&compressed);
         let pad = sectors * 4096 - total_bytes;
         body.resize(body.len() + pad, 0u8);
@@ -126,7 +122,6 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(&nether_region_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&end_region_dir).map_err(|e| e.to_string())?;
 
-    // 1. Write `level.dat`
     let mut version_tag = HashMap::new();
     version_tag.insert(
         "Name".to_string(),
@@ -156,7 +151,6 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
     let level_bytes = encode_gzipped_nbt("", &NbtTag::Compound(root_level))?;
     fs::write(target_dir.join("level.dat"), level_bytes).map_err(|e| e.to_string())?;
 
-    // 2. Generate 4 Overworld regions around (0,0): r.-1.-1, r.0.-1, r.-1.0, r.0.0 (-256..256)
     let sea_level = 62;
     for &(rx, rz) in &[(-1i32, -1i32), (0, -1), (-1, 0), (0, 0)] {
         let start_cx = if rx < 0 { 16 } else { 0 };
@@ -182,10 +176,9 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                     "minecraft:plains"
                 };
 
-                // Build sections Y=1..7 (world Y 16..127)
                 let mut sec_tags = Vec::new();
                 for sec_y in 1..=7 {
-                    let mut blocks = ["minecraft:air"; 4096];
+                    let mut blocks = vec!["minecraft:air"; 4096];
                     let mut has_any = false;
                     let y0 = sec_y * 16;
 
@@ -194,8 +187,6 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                         for lx in 0..16usize {
                             let wx = base_wx + lx as i32;
                             let h = terrain_height(wx, wz);
-
-                            // Underground lush/amethyst cavern around (20, 20) at Y=28..42!
                             let cave_dist = ((wx - 24) as f64).hypot((wz - 24) as f64);
 
                             for ly in 0..16usize {
@@ -208,7 +199,6 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                                     continue;
                                 }
 
-                                // Carve underground glowing cavern for Y-slice demo!
                                 if cave_dist < 42.0 && (26..=40).contains(&wy) {
                                     if wy == 26 {
                                         blocks[idx] = if ((wx + wz) & 7) == 0 {
@@ -229,11 +219,12 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                                 if wy <= h {
                                     has_any = true;
                                     blocks[idx] = if wy == h {
-                                        // Citadel plaza & walls near (16, 16)
                                         if (4..=28).contains(&wx) && (4..=28).contains(&wz) {
                                             if wx == 4 || wx == 28 || wz == 4 || wz == 28 {
                                                 "minecraft:stone_bricks"
-                                            } else if (14..=18).contains(&wx) && (14..=18).contains(&wz) {
+                                            } else if (14..=18).contains(&wx)
+                                                && (14..=18).contains(&wz)
+                                            {
                                                 "minecraft:gold_block"
                                             } else {
                                                 "minecraft:oak_planks"
@@ -290,13 +281,9 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
                 chunks.push((cx, cz, NbtTag::Compound(chunk)));
             }
         }
-        write_mca_file(
-            &ow_region_dir.join(format!("r.{rx}.{rz}.mca")),
-            chunks,
-        )?;
+        write_mca_file(&ow_region_dir.join(format!("r.{rx}.{rz}.mca")), chunks)?;
     }
 
-    // 3. Generate Nether `DIM-1/region/r.0.0.mca` INCLUDING Y=127 Bedrock Roof to showcase Roof Cutaway!
     {
         let mut chunks = Vec::new();
         for cz in 0..8usize {
@@ -311,7 +298,7 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
 
                 let mut sec_tags = Vec::new();
                 for sec_y in [2, 3, 4, 7] {
-                    let mut blocks = ["minecraft:air"; 4096];
+                    let mut blocks = vec!["minecraft:air"; 4096];
                     let y0 = sec_y * 16;
                     for lz in 0..16usize {
                         let wz = base_wz + lz as i32;
@@ -369,14 +356,13 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
         write_mca_file(&nether_region_dir.join("r.0.0.mca"), chunks)?;
     }
 
-    // 4. Generate The End `DIM1/region/r.0.0.mca`
     {
         let mut chunks = Vec::new();
         for cz in 0..6usize {
             for cx in 0..6usize {
                 let base_wx = (cx as i32) * 16;
                 let base_wz = (cz as i32) * 16;
-                let mut blocks = ["minecraft:air"; 4096];
+                let mut blocks = vec!["minecraft:air"; 4096];
                 let mut any = false;
                 for lz in 0..16usize {
                     let wz = base_wz + lz as i32;
@@ -419,7 +405,6 @@ pub fn generate_demo_world(target_dir: &Path) -> Result<String, String> {
         write_mca_file(&end_region_dir.join("r.0.0.mca"), chunks)?;
     }
 
-    // 5. Seed rich sample Landmarks, Portal Link, Route, and Region in `waystone-atlas.json`
     let now = "2026-12-11T17:00:00Z".to_string();
     let atlas = WorldAtlasData {
         schema_version: 1,

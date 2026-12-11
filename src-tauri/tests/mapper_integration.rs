@@ -175,18 +175,77 @@ fn test_legacy_pre_1_13_and_spanning_1_14_chunks() {
 }
 
 #[test]
+fn test_minecraft_26_palette_variants() {
+    // Test DataVersion 5023 (Minecraft 26.x) palette encodings:
+    // 1. Bare String `"minecraft:stone"`
+    // 2. Heterogeneous list wrapper `{"": "minecraft:grass_block"}`
+    // 3. Compound with `"id"` + lowercase `"properties"` `{"id": "minecraft:grass_block", "properties": {"snowy": "true"}}`
+    let mut wrapped = HashMap::new();
+    wrapped.insert("".to_string(), NbtTag::String("minecraft:grass_block".to_string()));
+
+    let mut props = HashMap::new();
+    props.insert("snowy".to_string(), NbtTag::String("true".to_string()));
+    let mut id_prop = HashMap::new();
+    id_prop.insert("id".to_string(), NbtTag::String("minecraft:grass_block".to_string()));
+    id_prop.insert("properties".to_string(), NbtTag::Compound(props));
+
+    let palette = NbtTag::List(vec![
+        NbtTag::Compound(wrapped),
+        NbtTag::Compound(id_prop),
+        NbtTag::String("minecraft:cinnabar".to_string()),
+    ]);
+
+    // 4 bits per entry -> 256 longs; set block 0 = idx 0, block 1 = idx 1, block 2 = idx 2
+    let mut longs = vec![0i64; 256];
+    longs[0] = (0) | (1 << 4) | (2 << 8);
+
+    let mut bs = HashMap::new();
+    bs.insert("palette".to_string(), palette);
+    bs.insert("data".to_string(), NbtTag::LongArray(longs));
+
+    let mut sec = HashMap::new();
+    sec.insert("Y".to_string(), NbtTag::Byte(4));
+    sec.insert("block_states".to_string(), NbtTag::Compound(bs));
+
+    let mut root = HashMap::new();
+    root.insert("DataVersion".to_string(), NbtTag::Int(5023));
+    root.insert("Status".to_string(), NbtTag::String("minecraft:full".to_string()));
+    root.insert("sections".to_string(), NbtTag::List(vec![NbtTag::Compound(sec)]));
+
+    let parsed = parse_chunk_from_nbt(&NbtTag::Compound(root)).expect("parse 26.x chunk");
+    assert_eq!(parsed.sections[0].get_block(0, 0, 0), "minecraft:grass_block");
+    assert_eq!(parsed.sections[0].get_block(1, 0, 0), "minecraft:snow_block");
+    assert_eq!(parsed.sections[0].get_block(2, 0, 0), "minecraft:cinnabar");
+}
+
+#[test]
 fn test_local_worlds_readonly_smoke_if_available() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .stack_size(16 * 1024 * 1024)
+        .build()
+        .unwrap();
     let worlds = discover_local_worlds();
-    // If real worlds exist on this dev machine, verify we can read summary & render 1 region cleanly (read-only!)
-    for w in worlds.iter().take(2) {
+    for w in worlds.iter().take(6) {
         let summary = load_world_summary(std::path::Path::new(&w.path))
             .expect("should load discovered local world summary");
         assert!(!summary.dimensions.is_empty());
         let first_dim = &summary.dimensions[0];
-        let [rx, rz] = first_dim.regions[0];
+        // Pick r.0.0 if available, otherwise first region
+        let [rx, rz] = first_dim
+            .regions
+            .iter()
+            .copied()
+            .find(|&[x, z]| x == 0 && z == 0)
+            .unwrap_or(first_dim.regions[0]);
         let mca = std::path::Path::new(&first_dim.region_dir).join(format!("r.{rx}.{rz}.mca"));
-        let (tile, _) = render_region_file(&mca, rx, rz, RenderSettings::default())
+        let (tile, _) = pool
+            .install(|| render_region_file(&mca, rx, rz, RenderSettings::default()))
             .expect("should render real local Minecraft region file");
         assert!(tile.image_data_url.starts_with("data:image/png;base64,"));
+        assert!(
+            tile.non_empty_chunks > 0,
+            "expected non_empty_chunks > 0 for world '{}' region r.{rx}.{rz}.mca",
+            w.level_name
+        );
     }
 }

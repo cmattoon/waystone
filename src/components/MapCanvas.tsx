@@ -53,6 +53,18 @@ interface ContextMenuState {
   surfaceY: number;
 }
 
+function decodeDataUrlToBitmap(dataUrl: string): Promise<ImageBitmap> {
+  const commaIdx = dataUrl.indexOf(",");
+  const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: "image/png" });
+  return createImageBitmap(blob);
+}
+
 function pointToSegmentDist(p: Coord2D, a: Coord2D, b: Coord2D): number {
   const dx = b.x - a.x;
   const dz = b.z - a.z;
@@ -273,11 +285,10 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
             rz,
             settings,
           );
-          const resp = await fetch(rendered.imageDataUrl);
-          const blob = await resp.blob();
-          const bitmap = await createImageBitmap(blob);
+          const bitmap = await decodeDataUrlToBitmap(rendered.imageDataUrl);
           tileBitmapsRef.current.set(key, bitmap);
-        } catch {
+        } catch (err) {
+          console.error(`Failed rendering region r.${rx}.${rz}.mca:`, err);
           failedKeysRef.current.add(key);
         } finally {
           inFlightKeysRef.current.delete(key);
@@ -422,10 +433,17 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
           ctx.lineWidth = 1;
           ctx.strokeRect(sx + 0.5, sy + 0.5, sizePx - 1, sizePx - 1);
           if (sizePx > 72) {
-            ctx.fillStyle = "rgba(148, 163, 184, 0.65)";
+            const isFailed = failedKeysRef.current.has(key);
+            ctx.fillStyle = isFailed
+              ? "rgba(248, 113, 113, 0.85)"
+              : "rgba(148, 163, 184, 0.65)";
             ctx.font = "500 11px ui-monospace, SFMono-Regular, Menlo, monospace";
             ctx.textAlign = "center";
-            ctx.fillText(`Loading r.${rx}.${rz}…`, sx + sizePx / 2, sy + sizePx / 2);
+            ctx.fillText(
+              isFailed ? `Error r.${rx}.${rz}` : `Loading r.${rx}.${rz}…`,
+              sx + sizePx / 2,
+              sy + sizePx / 2,
+            );
           }
         }
       }

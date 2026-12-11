@@ -69,12 +69,24 @@ impl MapperCache {
 
 pub struct AppState {
     pub cache: Arc<Mutex<MapperCache>>,
+    /// Dedicated Rayon pool with 16 MB per-thread stack (macOS secondary pthreads default to 512 KB!)
+    pub render_pool: Arc<rayon::ThreadPool>,
+    /// Serialize region jobs onto `render_pool` so 1024 chunks saturate all cores without cross-region work-stealing stack nesting
+    pub render_gate: Arc<Mutex<()>>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .thread_name(|idx| format!("waystone-worker-{idx}"))
+            .stack_size(16 * 1024 * 1024)
+            .build()
+            .expect("failed creating Waystone render thread pool");
+
         Self {
-            cache: Arc::new(Mutex::new(MapperCache::new(160))),
+            cache: Arc::new(Mutex::new(MapperCache::new(256))),
+            render_pool: Arc::new(pool),
+            render_gate: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -108,7 +120,9 @@ fn create_and_open_demo_world(state: State<'_, AppState>) -> Result<OpenWorldRes
         .unwrap_or_else(std::env::temp_dir)
         .join("waystone-minecraft-mapper")
         .join("demo-world");
-    generate_demo_world(&demo_dir)?;
+    let pool = Arc::clone(&state.render_pool);
+    let dir_clone = demo_dir.clone();
+    pool.install(|| generate_demo_world(&dir_clone))?;
     let world = load_world_summary(&demo_dir)?;
     let atlas = load_world_atlas(&demo_dir, &world.level_name)?;
     if let Ok(mut guard) = state.cache.lock() {
@@ -140,12 +154,26 @@ async fn render_region_tile(
     }
 
     let cache_arc = Arc::clone(&state.cache);
+    let pool_arc = Arc::clone(&state.render_pool);
+    let gate_arc = Arc::clone(&state.render_gate);
+
     tauri::async_runtime::spawn_blocking(move || {
+        // Re-check cache after acquiring gate in case a duplicate request arrived
+        let _gate = gate_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(guard) = cache_arc.lock() {
+            if let Some(hit) = guard.entries.get(&key) {
+                return Ok(hit.tile.clone());
+            }
+        }
+
         let mca_path = Path::new(&region_dir).join(format!("r.{region_x}.{region_z}.mca"));
         if !mca_path.is_file() {
             return Err(format!("Region file not found: {}", mca_path.display()));
         }
-        let (tile, surface) = render_region_file(&mca_path, region_x, region_z, settings)?;
+
+        let (tile, surface) =
+            pool_arc.install(|| render_region_file(&mca_path, region_x, region_z, settings))?;
+
         if let Ok(mut guard) = cache_arc.lock() {
             guard.insert(
                 key,
@@ -200,7 +228,9 @@ fn inspect_block(
     } else {
         let mca_path = Path::new(&region_dir).join(format!("r.{region_x}.{region_z}.mca"));
         if mca_path.is_file() {
-            inspect_single_column(&mca_path, world_x, world_z, settings)
+            state
+                .render_pool
+                .install(|| inspect_single_column(&mca_path, world_x, world_z, settings))
         } else {
             None
         }
@@ -229,7 +259,7 @@ fn inspect_block(
             region_z,
             block: None,
             biome: None,
-            water_depth: 0,
+        water_depth: 0,
         }),
     }
 }

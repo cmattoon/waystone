@@ -118,18 +118,41 @@ struct FastReader<'a> {
     pos: usize,
 }
 
+enum SkipWork {
+    Payload(u8),
+    ListItems { elem_type: u8, remaining: usize },
+    CompoundFields,
+}
+
 impl<'a> FastReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
     #[inline]
+    fn advance(&mut self, len: usize) -> Result<(), String> {
+        let next = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "NBT offset overflow".to_string())?;
+        if next > self.data.len() {
+            return Err("Unexpected EOF while skipping NBT".to_string());
+        }
+        self.pos = next;
+        Ok(())
+    }
+
+    #[inline]
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
-        if self.pos + len > self.data.len() {
+        let next = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "NBT offset overflow".to_string())?;
+        if next > self.data.len() {
             return Err("Unexpected EOF while reading NBT".to_string());
         }
-        let slice = &self.data[self.pos..self.pos + len];
-        self.pos += len;
+        let slice = &self.data[self.pos..next];
+        self.pos = next;
         Ok(slice)
     }
 
@@ -170,14 +193,111 @@ impl<'a> FastReader<'a> {
     }
 
     #[inline]
-    fn read_string(&mut self) -> Result<String, String> {
+    fn read_str_raw(&mut self) -> Result<&'a [u8], String> {
         let len = self.read_u16()? as usize;
-        let bytes = self.read_bytes(len)?;
+        self.read_bytes(len)
+    }
+
+    #[inline]
+    fn read_string(&mut self) -> Result<String, String> {
+        let bytes = self.read_str_raw()?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
+    /// Zero-recursion, zero-allocation iterative skip for unneeded NBT subtrees (e.g. `block_entities`, `structures`, `BlockLight`)
+    fn skip_payload(&mut self, initial_type: u8) -> Result<(), String> {
+        let mut stack = Vec::with_capacity(16);
+        stack.push(SkipWork::Payload(initial_type));
+
+        while let Some(work) = stack.pop() {
+            match work {
+                SkipWork::Payload(tag_type) => match tag_type {
+                    0 => {}
+                    1 => self.advance(1)?,
+                    2 => self.advance(2)?,
+                    3 | 5 => self.advance(4)?,
+                    4 | 6 => self.advance(8)?,
+                    7 => {
+                        let len = self.read_i32()?;
+                        if len < 0 {
+                            return Err("Negative ByteArray length".to_string());
+                        }
+                        self.advance(len as usize)?;
+                    }
+                    8 => {
+                        let len = self.read_u16()? as usize;
+                        self.advance(len)?;
+                    }
+                    9 => {
+                        let elem_type = self.read_u8()?;
+                        let len = self.read_i32()?;
+                        if len > 0 {
+                            let count = len as usize;
+                            // Fast-path fixed-width primitive lists in O(1)!
+                            match elem_type {
+                                0 => {}
+                                1 => self.advance(count)?,
+                                2 => self.advance(count.checked_mul(2).ok_or("List overflow")?)?,
+                                3 | 5 => {
+                                    self.advance(count.checked_mul(4).ok_or("List overflow")?)?
+                                }
+                                4 | 6 => {
+                                    self.advance(count.checked_mul(8).ok_or("List overflow")?)?
+                                }
+                                _ => stack.push(SkipWork::ListItems {
+                                    elem_type,
+                                    remaining: count,
+                                }),
+                            }
+                        }
+                    }
+                    10 => {
+                        stack.push(SkipWork::CompoundFields);
+                    }
+                    11 => {
+                        let len = self.read_i32()?;
+                        if len < 0 {
+                            return Err("Negative IntArray length".to_string());
+                        }
+                        self.advance((len as usize).checked_mul(4).ok_or("IntArray overflow")?)?;
+                    }
+                    12 => {
+                        let len = self.read_i32()?;
+                        if len < 0 {
+                            return Err("Negative LongArray length".to_string());
+                        }
+                        self.advance((len as usize).checked_mul(8).ok_or("LongArray overflow")?)?;
+                    }
+                    other => return Err(format!("Unknown NBT tag type while skipping: {other}")),
+                },
+                SkipWork::ListItems {
+                    elem_type,
+                    remaining,
+                } => {
+                    if remaining > 1 {
+                        stack.push(SkipWork::ListItems {
+                            elem_type,
+                            remaining: remaining - 1,
+                        });
+                    }
+                    stack.push(SkipWork::Payload(elem_type));
+                }
+                SkipWork::CompoundFields => {
+                    let entry_type = self.read_u8()?;
+                    if entry_type != 0 {
+                        let name_len = self.read_u16()? as usize;
+                        self.advance(name_len)?;
+                        stack.push(SkipWork::CompoundFields);
+                        stack.push(SkipWork::Payload(entry_type));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn read_payload(&mut self, tag_type: u8, depth: usize) -> Result<NbtTag, String> {
-        if depth > 512 {
+        if depth > 128 {
             return Err("NBT nesting depth limit exceeded".to_string());
         }
         match tag_type {
@@ -255,6 +375,82 @@ impl<'a> FastReader<'a> {
             other => Err(format!("Unknown NBT tag type: {other}")),
         }
     }
+
+    /// Read a single section compound, skipping `BlockLight` and `SkyLight` byte arrays!
+    fn read_section_compound(&mut self) -> Result<NbtTag, String> {
+        let mut map = HashMap::with_capacity(6);
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            let key_raw = self.read_str_raw()?;
+            match key_raw {
+                b"Y" | b"block_states" | b"biomes" | b"Palette" | b"BlockStates" | b"Blocks"
+                | b"Data" | b"Add" => {
+                    let key = String::from_utf8_lossy(key_raw).into_owned();
+                    let val = self.read_payload(entry_type, 2)?;
+                    map.insert(key, val);
+                }
+                _ => {
+                    self.skip_payload(entry_type)?;
+                }
+            }
+        }
+        Ok(NbtTag::Compound(map))
+    }
+
+    fn read_sections_list(&mut self) -> Result<NbtTag, String> {
+        let elem_type = self.read_u8()?;
+        let len = self.read_i32()?;
+        if len <= 0 {
+            return Ok(NbtTag::List(Vec::new()));
+        }
+        let count = len as usize;
+        if elem_type != 10 {
+            for _ in 0..count {
+                self.skip_payload(elem_type)?;
+            }
+            return Ok(NbtTag::List(Vec::new()));
+        }
+        let mut secs = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            secs.push(self.read_section_compound()?);
+        }
+        Ok(NbtTag::List(secs))
+    }
+
+    fn read_chunk_compound(&mut self, is_level_subcompound: bool) -> Result<NbtTag, String> {
+        let mut map = HashMap::with_capacity(6);
+        loop {
+            let entry_type = self.read_u8()?;
+            if entry_type == 0 {
+                break;
+            }
+            let key_raw = self.read_str_raw()?;
+            match key_raw {
+                b"DataVersion" | b"Status" | b"Biomes" => {
+                    let key = String::from_utf8_lossy(key_raw).into_owned();
+                    let val = self.read_payload(entry_type, 1)?;
+                    map.insert(key, val);
+                }
+                b"sections" | b"Sections" if entry_type == 9 => {
+                    let key = String::from_utf8_lossy(key_raw).into_owned();
+                    let val = self.read_sections_list()?;
+                    map.insert(key, val);
+                }
+                b"Level" if !is_level_subcompound && entry_type == 10 => {
+                    let val = self.read_chunk_compound(true)?;
+                    map.insert("Level".to_string(), val);
+                }
+                _ => {
+                    // Skip heavy `block_entities`, `entities`, `structures`, `Heightmaps`, `blending_data`, etc.!
+                    self.skip_payload(entry_type)?;
+                }
+            }
+        }
+        Ok(NbtTag::Compound(map))
+    }
 }
 
 pub fn parse_nbt_slice(bytes: &[u8]) -> Result<NbtTag, String> {
@@ -263,9 +459,19 @@ pub fn parse_nbt_slice(bytes: &[u8]) -> Result<NbtTag, String> {
     if root_type == 0 {
         return Ok(NbtTag::End);
     }
-    // Root tag in standard Java NBT has a 2-byte name (1.20.2+ network NBT omits root name, handle standard file NBT)
-    let _root_name = reader.read_string()?;
+    let _root_name = reader.read_str_raw()?;
     reader.read_payload(root_type, 0)
+}
+
+/// Fast chunk-specialized NBT parser: skips `block_entities`, `structures`, light arrays, etc. iteratively!
+pub fn parse_chunk_nbt_slice(bytes: &[u8]) -> Result<NbtTag, String> {
+    let mut reader = FastReader::new(bytes);
+    let root_type = reader.read_u8()?;
+    if root_type != 10 {
+        return Err(format!("Expected root Compound (10), got {root_type}"));
+    }
+    let _root_name = reader.read_str_raw()?;
+    reader.read_chunk_compound(false)
 }
 
 pub fn parse_maybe_gzipped_nbt(bytes: &[u8]) -> Result<NbtTag, String> {

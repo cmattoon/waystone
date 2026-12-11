@@ -287,8 +287,8 @@ pub fn render_region_file(
         return Err("Region file smaller than 4096 bytes".to_string());
     }
 
-    // Parallelize across all 1024 chunks (32x32) in the region!
-    let chunk_results: Vec<Option<Box<[ColumnSample; 256]>>> = (0..1024usize)
+    // Parallelize across all 1024 chunks (32x32) in the region using heap vectors!
+    let chunk_results: Vec<Option<Vec<ColumnSample>>> = (0..1024usize)
         .into_par_iter()
         .map(|chunk_idx| {
             let cx = chunk_idx & 31;
@@ -296,10 +296,7 @@ pub fn render_region_file(
             let nbt = read_raw_chunk_nbt(&region_bytes, cx, cz)?;
             let parsed = parse_chunk_from_nbt(&nbt)?;
 
-            let mut cols: Box<[ColumnSample; 256]> = vec![ColumnSample::default(); 256]
-                .into_boxed_slice()
-                .try_into()
-                .ok()?;
+            let mut cols = Vec::with_capacity(256);
             let mut any_valid = false;
             for lz in 0..16 {
                 for lx in 0..16 {
@@ -307,7 +304,7 @@ pub fn render_region_file(
                     if s.valid {
                         any_valid = true;
                     }
-                    cols[(lz << 4) | lx] = s;
+                    cols.push(s);
                 }
             }
             if any_valid {

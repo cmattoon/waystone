@@ -1,4 +1,4 @@
-use crate::nbt::{parse_maybe_gzipped_nbt, parse_nbt_slice, NbtTag};
+use crate::nbt::{parse_chunk_nbt_slice, parse_maybe_gzipped_nbt, NbtTag};
 use crate::palette::{is_air_or_invisible, legacy_biome_name, legacy_block_name, strip_ns};
 use base64::Engine;
 use flate2::read::{GzDecoder, ZlibDecoder};
@@ -54,15 +54,15 @@ pub struct DiscoveredWorld {
     pub source_label: String,
 }
 
-/// Parsed section inside a chunk
+/// Parsed section inside a chunk (heap-backed vectors to avoid large stack frames)
 pub struct ParsedSection {
     pub section_y: i32,
     pub block_palette: Vec<String>,
     /// Palette index per block (4096 entries: y*256 + z*16 + x), None if uniform `block_palette[0]`
-    pub block_indices: Option<Box<[u16; 4096]>>,
+    pub block_indices: Option<Vec<u16>>,
     pub biome_palette: Vec<String>,
     /// Palette index per 4x4x4 cell (64 entries: cy*16 + cz*4 + cx), None if uniform `biome_palette[0]`
-    pub biome_indices: Option<[u8; 64]>,
+    pub biome_indices: Option<Vec<u8>>,
 }
 
 impl ParsedSection {
@@ -104,8 +104,8 @@ impl ParsedSection {
 pub struct ParsedChunk {
     /// Sorted descending by `section_y` for fast top-down scanning
     pub sections: Vec<ParsedSection>,
-    /// Fallback 2D column biomes (for pre-1.18 chunks)
-    pub column_biomes: Option<Box<[String; 256]>>,
+    /// Fallback 2D column biomes (for pre-1.18 chunks, len 256)
+    pub column_biomes: Option<Vec<String>>,
 }
 
 impl ParsedChunk {
@@ -121,7 +121,9 @@ impl ParsedChunk {
             }
         }
         if let Some(cols) = &self.column_biomes {
-            return cols[(lz << 4) | lx].as_str();
+            if let Some(b) = cols.get((lz << 4) | lx) {
+                return b.as_str();
+            }
         }
         if let Some(sec) = self.sections.first() {
             if let Some(b) = sec.get_biome(lx, 0, lz) {
@@ -268,7 +270,6 @@ pub fn discover_dimensions(world_dir: &Path) -> Vec<DimensionSummary> {
         }
     }
 
-    // Order Overworld, Nether, End first, then custom dimensions alphabetically
     found.sort_by_key(|d| match d.id.as_str() {
         "minecraft:overworld" => (0, d.name.clone()),
         "minecraft:the_nether" => (1, d.name.clone()),
@@ -369,7 +370,6 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
                 .and_then(|t| t.as_str())
                 .map(|s| s.to_string())
                 .or_else(|| {
-                    // 26.x stores `version` or `DataVersion`
                     data.get("version")
                         .and_then(|v| v.get("id"))
                         .and_then(|t| t.as_str())
@@ -378,7 +378,6 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
             last_played = data.get("LastPlayed").and_then(|t| t.as_i64());
             game_type = data.get("GameType").and_then(|t| t.as_i32());
 
-            // Classic SpawnX / SpawnY / SpawnZ
             if let Some(sx) = data.get("SpawnX").and_then(|t| t.as_i32()) {
                 spawn_x = sx;
             }
@@ -389,7 +388,6 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
                 spawn_z = sz;
             }
 
-            // Modern 26.x `spawn.pos` IntArray [x, y, z]
             if let Some(pos) = data
                 .get("spawn")
                 .and_then(|s| s.get("pos"))
@@ -402,7 +400,6 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
                 }
             }
 
-            // Seed in 1.16–1.21 (`WorldGenSettings.seed`) or pre-1.16 (`RandomSeed`)
             if let Some(s) = data
                 .get("WorldGenSettings")
                 .and_then(|w| w.get("seed"))
@@ -415,7 +412,6 @@ pub fn load_world_summary(world_dir: &Path) -> Result<WorldSummary, String> {
         }
     }
 
-    // Modern 26.1+ stores `seed` inside `data/minecraft/world_gen_settings.dat`
     if seed.is_none() {
         let wgs_path = world_dir
             .join("data")
@@ -461,18 +457,15 @@ pub fn discover_local_worlds() -> Vec<DiscoveredWorld> {
     let mut candidate_roots: Vec<(PathBuf, &'static str)> = Vec::new();
 
     if let Some(home) = dirs::home_dir() {
-        // macOS vanilla
         candidate_roots.push((
             home.join("Library/Application Support/minecraft/saves"),
             "Minecraft Launcher",
         ));
-        // Linux vanilla & Flatpak
         candidate_roots.push((home.join(".minecraft/saves"), "Minecraft Launcher"));
         candidate_roots.push((
             home.join(".var/app/com.mojang.Minecraft/.minecraft/saves"),
             "Flatpak",
         ));
-        // Modrinth App (macOS & Linux)
         for mr_root in [
             home.join("Library/Application Support/ModrinthApp/profiles"),
             home.join("Library/Application Support/com.modrinth.theseus/profiles"),
@@ -484,7 +477,6 @@ pub fn discover_local_worlds() -> Vec<DiscoveredWorld> {
                 }
             }
         }
-        // PrismLauncher (macOS & Linux)
         for prism_root in [
             home.join("Library/Application Support/PrismLauncher/instances"),
             home.join(".local/share/PrismLauncher/instances"),
@@ -529,7 +521,6 @@ pub fn discover_local_worlds() -> Vec<DiscoveredWorld> {
             if !world_path.join("level.dat").is_file() {
                 continue;
             }
-            // Quick check that at least one region dir exists
             if discover_dimensions(&world_path).is_empty() {
                 continue;
             }
@@ -640,36 +631,36 @@ pub fn read_raw_chunk_nbt(region_bytes: &[u8], cx: usize, cz: usize) -> Option<N
             let mut dec = GzDecoder::new(Cursor::new(payload));
             let mut raw = Vec::with_capacity(payload.len() * 3);
             dec.read_to_end(&mut raw).ok()?;
-            parse_nbt_slice(&raw).ok()
+            parse_chunk_nbt_slice(&raw).ok()
         }
         2 => {
             let mut dec = ZlibDecoder::new(Cursor::new(payload));
             let mut raw = Vec::with_capacity(payload.len() * 3);
             dec.read_to_end(&mut raw).ok()?;
-            parse_nbt_slice(&raw).ok()
+            parse_chunk_nbt_slice(&raw).ok()
         }
-        3 => parse_nbt_slice(payload).ok(),
+        3 => parse_chunk_nbt_slice(payload).ok(),
         4 => {
             let raw = decompress_mc_lz4(payload).ok()?;
-            parse_nbt_slice(&raw).ok()
+            parse_chunk_nbt_slice(&raw).ok()
         }
         _ => None,
     }
 }
 
-/// Unpack 4096 block palette indices from `LongArray`
+/// Unpack 4096 block palette indices from `LongArray` directly into a heap `Vec<u16>`
 fn unpack_block_states(
     longs: &[i64],
     palette_len: usize,
     padded_longs: bool,
-) -> Option<Box<[u16; 4096]>> {
+) -> Option<Vec<u16>> {
     if palette_len <= 1 || longs.is_empty() {
         return None;
     }
     let bits = ((palette_len - 1).ilog2() as usize + 1).max(4);
     let mask = (1u64 << bits) - 1;
     let max_idx = (palette_len - 1) as u16;
-    let mut out = Box::new([0u16; 4096]);
+    let mut out = vec![0u16; 4096];
 
     if padded_longs {
         let per_long = 64 / bits;
@@ -717,7 +708,7 @@ fn unpack_block_states(
 }
 
 /// Unpack 64 biome palette indices (4x4x4 cells per section) from 1.18+ `biomes.data`
-fn unpack_section_biomes(longs: &[i64], palette_len: usize) -> Option<[u8; 64]> {
+fn unpack_section_biomes(longs: &[i64], palette_len: usize) -> Option<Vec<u8>> {
     if palette_len <= 1 || longs.is_empty() {
         return None;
     }
@@ -725,7 +716,7 @@ fn unpack_section_biomes(longs: &[i64], palette_len: usize) -> Option<[u8; 64]> 
     let mask = (1u64 << bits) - 1;
     let per_long = 64 / bits;
     let max_idx = (palette_len - 1) as u8;
-    let mut out = [0u8; 64];
+    let mut out = vec![0u8; 64];
 
     let mut cell = 0usize;
     for &word in longs {
@@ -745,28 +736,55 @@ fn unpack_section_biomes(longs: &[i64], palette_len: usize) -> Option<[u8; 64]> 
     Some(out)
 }
 
+/// Handles ALL Minecraft palette entry encodings:
+/// - 1.13..1.21.x: `{"Name": "minecraft:grass_block", "Properties": {"snowy": "false"}}`
+/// - 26.x (`DV >= 5000`) pure string list: `"minecraft:stone"`
+/// - 26.x heterogeneous list wrapper: `{"": "minecraft:grass_block"}`
+/// - 26.x compound with properties: `{"id": "minecraft:cobblestone_stairs", "properties": {...}}`
 fn format_palette_entry(entry: &NbtTag) -> String {
+    if let Some(s) = entry.as_str() {
+        return s.to_string();
+    }
+    if let Some(wrapped) = entry.get("") {
+        return format_palette_entry(wrapped);
+    }
+
     let name = entry
         .get("Name")
+        .or_else(|| entry.get("id"))
         .and_then(|n| n.as_str())
         .unwrap_or("minecraft:air");
-    // Preserve snowy grass hint via synthetic suffix? Better: check `Properties.snowy == "true"`!
+
     if strip_ns(name) == "grass_block" {
-        if let Some("true") = entry
+        let snowy = entry
             .get("Properties")
+            .or_else(|| entry.get("properties"))
             .and_then(|p| p.get("snowy"))
-            .and_then(|s| s.as_str())
-        {
+            .and_then(|s| s.as_str());
+        if snowy == Some("true") {
             return "minecraft:snow_block".to_string();
         }
     }
     name.to_string()
 }
 
+fn format_biome_entry(entry: &NbtTag) -> Option<String> {
+    if let Some(s) = entry.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(wrapped) = entry.get("") {
+        return format_biome_entry(wrapped);
+    }
+    entry
+        .get("id")
+        .or_else(|| entry.get("Name"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string())
+}
+
 pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
     let data_version = root.get("DataVersion").and_then(|t| t.as_i32()).unwrap_or(0);
 
-    // Check generation status: skip ungenerated protochunks (`empty`, `structure_starts`, etc.) if no surface blocks exist
     let level = root.get("Level").unwrap_or(root);
     if let Some(status) = level
         .get("Status")
@@ -810,11 +828,7 @@ pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
                 let bpal: Vec<String> = biomes
                     .get("palette")
                     .and_then(|p| p.as_list())
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(|t| t.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
+                    .map(|list| list.iter().filter_map(format_biome_entry).collect())
                     .unwrap_or_default();
                 let bind = biomes
                     .get("data")
@@ -866,7 +880,6 @@ pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
                     sections.push(parsed);
                 }
             } else if let Some(blocks) = sec.get("Blocks").and_then(|b| b.as_byte_array()) {
-                // Pre-1.13 Legacy Anvil (4096 block IDs + 2048 nibble Data + optional 2048 nibble Add)
                 if blocks.len() < 4096 {
                     continue;
                 }
@@ -875,9 +888,9 @@ pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
 
                 let mut palette_map: HashMap<&'static str, u16> = HashMap::new();
                 let mut block_palette: Vec<String> = Vec::new();
-                let mut indices = Box::new([0u16; 4096]);
+                let mut indices = vec![0u16; 4096];
 
-                for idx in 0..4096 {
+                for (idx, out_slot) in indices.iter_mut().enumerate() {
                     let add = add_nibbles
                         .and_then(|arr| arr.get(idx >> 1).copied())
                         .map(|b| if (idx & 1) == 0 { b & 0x0F } else { b >> 4 })
@@ -896,7 +909,7 @@ pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
                         palette_map.insert(name, next);
                         next
                     };
-                    indices[idx] = pal_idx;
+                    *out_slot = pal_idx;
                 }
 
                 let block_indices = if block_palette.len() <= 1 {
@@ -922,16 +935,13 @@ pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
         return None;
     }
 
-    // Sort sections descending by Y so top-down raycasts touch top sections first
     sections.sort_unstable_by(|a, b| b.section_y.cmp(&a.section_y));
 
-    // Extract legacy 2D column biomes (`Level.Biomes`) when present
     let column_biomes = if let Some(b_bytes) = level.get("Biomes").and_then(|b| b.as_byte_array()) {
         if b_bytes.len() >= 256 {
-            let mut arr: Box<[String; 256]> =
-                vec![String::new(); 256].into_boxed_slice().try_into().ok()?;
-            for i in 0..256 {
-                arr[i] = legacy_biome_name(b_bytes[i]).to_string();
+            let mut arr = Vec::with_capacity(256);
+            for &b in &b_bytes[..256] {
+                arr.push(legacy_biome_name(b).to_string());
             }
             Some(arr)
         } else {
@@ -939,22 +949,20 @@ pub fn parse_chunk_from_nbt(root: &NbtTag) -> Option<ParsedChunk> {
         }
     } else if let Some(b_ints) = level.get("Biomes").and_then(|b| b.as_int_array()) {
         if b_ints.len() >= 256 {
-            let mut arr: Box<[String; 256]> =
-                vec![String::new(); 256].into_boxed_slice().try_into().ok()?;
+            let mut arr = Vec::with_capacity(256);
             if b_ints.len() >= 1024 {
-                // 4x4x4 biome array (1.15 - 1.17): sample near surface (y=64 -> cell_y=16)
                 let cell_y = 16usize.min((b_ints.len() / 16).saturating_sub(1));
                 for lz in 0..16 {
                     for lx in 0..16 {
                         let cell_idx = cell_y * 16 + (lz >> 2) * 4 + (lx >> 2);
                         let id = b_ints.get(cell_idx).copied().unwrap_or(1).clamp(0, 255) as u8;
-                        arr[(lz << 4) | lx] = legacy_biome_name(id).to_string();
+                        arr.push(legacy_biome_name(id).to_string());
                     }
                 }
             } else {
-                for i in 0..256 {
-                    let id = b_ints[i].clamp(0, 255) as u8;
-                    arr[i] = legacy_biome_name(id).to_string();
+                for &v in &b_ints[..256] {
+                    let id = v.clamp(0, 255) as u8;
+                    arr.push(legacy_biome_name(id).to_string());
                 }
             }
             Some(arr)
