@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and release (e.g. v0.1.0)"
+        description: "Existing git tag to build and release (e.g. v0.1.2)"
         required: true
         type: string
 
@@ -18,13 +18,15 @@ jobs:
   # 1. Verify tests & create a single Draft GitHub Release so matrix jobs don't race
   prepare-release:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Resolve tag & semantic version
         id: meta
@@ -49,9 +51,9 @@ jobs:
             patchelf
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24
           cache: "npm"
 
       - name: Install Rust stable
@@ -73,10 +75,11 @@ jobs:
       - name: Create or ensure Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag_name }}
           VER: ${{ steps.meta.outputs.version }}
         run: |
-          if gh release view "${TAG}" >/dev/null 2>&1; then
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; reusing it."
           else
             cat <<EOF > release-notes.md
@@ -90,6 +93,7 @@ jobs:
           EOF
             sed -i 's/^          //' release-notes.md
             gh release create "${TAG}" \
+              --repo "${REPO}" \
               --draft \
               --generate-notes \
               --title "Waystone ${TAG}" \
@@ -119,7 +123,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ needs.prepare-release.outputs.tag_name }}
 
@@ -154,9 +158,9 @@ jobs:
             patchelf
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24
           cache: "npm"
 
       - name: Install Rust stable
@@ -173,7 +177,7 @@ jobs:
         run: npm ci
 
       - name: Build & upload Tauri bundles to GitHub Release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Ad-hoc sign macOS bundle when Apple Developer certificates aren't configured
@@ -189,15 +193,18 @@ jobs:
   publish-release:
     needs: [prepare-release, build-tauri]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare-release.outputs.tag_name }}
           IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
         run: |
           if [ "${IS_PRERELEASE}" = "true" ]; then
-            gh release edit "${TAG}" --draft=false --prerelease
+            gh release edit "${TAG}" --repo "${REPO}" --draft=false --prerelease
           else
-            gh release edit "${TAG}" --draft=false --latest
+            gh release edit "${TAG}" --repo "${REPO}" --draft=false --latest
           fi
