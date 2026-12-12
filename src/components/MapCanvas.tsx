@@ -20,6 +20,7 @@ import type {
   MapShape,
   PlayerPosition,
   RenderSettings,
+  StructureUserState,
   ToolMode,
 } from "../types";
 
@@ -33,6 +34,11 @@ interface MapCanvasProps {
   showStructures: boolean;
   structures: DetectedStructure[];
   structuresLoading: boolean;
+  structureStates: Record<string, StructureUserState>;
+  onUpdateStructureState: (
+    structureKey: string,
+    patch: Partial<StructureUserState>,
+  ) => void;
   enabledStructureCategories: Set<string>;
   onToggleStructureCategory: (catId: string) => void;
   onSetAllStructureCategories: (mode: "all" | "major" | "none") => void;
@@ -117,6 +123,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
   showStructures,
   structures,
   structuresLoading,
+  structureStates,
+  onUpdateStructureState,
   enabledStructureCategories,
   onToggleStructureCategory,
   onSetAllStructureCategories,
@@ -760,7 +768,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.restore();
     }
 
-    // 5. Structure Finder Overlay (Chunkbase-style square badges!)
+    // 5. Structure Finder Overlay (Chunkbase-style square badges + Completed dimming + Village 5-star ratings!)
     if (showStructures && filteredStructures.length > 0) {
       ctx.save();
       const boxSize = 23;
@@ -769,15 +777,24 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       for (const st of filteredStructures) {
         const { sx, sy } = worldToScreen(st.x + 0.5, st.z + 0.5);
         if (
-          sx < -32 ||
-          sx > viewport.width + 32 ||
-          sy < -32 ||
-          sy > viewport.height + 32
+          sx < -36 ||
+          sx > viewport.width + 36 ||
+          sy < -36 ||
+          sy > viewport.height + 36
         ) {
           continue;
         }
         const meta = getStructureMeta(st.category);
         const isSelected = activeStructurePopup?.structure.id === st.id;
+        const stKey = `${dimension.id}|${st.id}`;
+        const userState = structureStates[stKey];
+        const isCompleted = Boolean(userState?.completed);
+        const rating = userState?.rating ?? 0;
+
+        ctx.save();
+        if (isCompleted) {
+          ctx.globalAlpha = isSelected ? 0.68 : 0.30;
+        }
 
         // Outer shadow + square badge
         ctx.fillStyle = "rgba(2, 6, 23, 0.85)";
@@ -791,12 +808,16 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         );
         ctx.fill();
 
-        ctx.fillStyle = meta.bgColor;
+        ctx.fillStyle = isCompleted ? "#111827" : meta.bgColor;
         ctx.beginPath();
         ctx.roundRect(sx - halfBox, sy - halfBox, boxSize, boxSize, 4);
         ctx.fill();
 
-        ctx.strokeStyle = isSelected ? "#ffffff" : meta.color;
+        ctx.strokeStyle = isSelected
+          ? "#ffffff"
+          : isCompleted
+            ? "#64748b"
+            : meta.color;
         ctx.lineWidth = isSelected ? 2.4 : 1.6;
         ctx.stroke();
 
@@ -806,8 +827,41 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
         ctx.fillStyle = "#ffffff";
         ctx.fillText(meta.glyph, sx, sy + 0.5);
 
+        // Completed checkmark corner badge
+        if (isCompleted) {
+          ctx.fillStyle = "#10b981";
+          ctx.beginPath();
+          ctx.arc(sx + halfBox - 2, sy - halfBox + 2, 5.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.font = "800 8px Inter, system-ui, sans-serif";
+          ctx.fillStyle = "#022c22";
+          ctx.fillText("✓", sx + halfBox - 2, sy - halfBox + 2.5);
+        }
+
+        // Village 5-Star Rating Pill above the icon!
+        if (st.category === "village" && rating >= 1 && rating <= 5) {
+          const stars = "★".repeat(rating);
+          ctx.font = "700 9.5px system-ui, sans-serif";
+          const stw = ctx.measureText(stars).width;
+          ctx.fillStyle = "rgba(15, 23, 42, 0.90)";
+          ctx.beginPath();
+          ctx.roundRect(
+            sx - stw / 2 - 4,
+            sy - halfBox - 15,
+            stw + 8,
+            12.5,
+            3.5,
+          );
+          ctx.fill();
+          ctx.strokeStyle = "rgba(250, 204, 21, 0.55)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = "#facc15";
+          ctx.fillText(stars, sx, sy - halfBox - 8.5);
+        }
+
         if (isSelected || (showLabels && camera.zoom >= 1.5)) {
-          const lbl = st.label;
+          const lbl = isCompleted ? `${st.label} ✓` : st.label;
           ctx.font = "600 10px Inter, system-ui, sans-serif";
           const tw = ctx.measureText(lbl).width;
           ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
@@ -817,6 +871,8 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
           ctx.fillStyle = "#e2e8f0";
           ctx.fillText(lbl, sx, sy + halfBox + 11);
         }
+
+        ctx.restore();
       }
       ctx.restore();
     }
@@ -1001,8 +1057,13 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       }
       const isSelected = lm.id === selectedLandmarkId;
       const isPortalLinked = Boolean(lm.linkedLandmarkId);
+      const isLmCompleted = Boolean(lm.completed);
+      const lmRating = lm.rating ?? 0;
 
       ctx.save();
+      if (isLmCompleted) {
+        ctx.globalAlpha = isSelected ? 0.72 : 0.36;
+      }
 
       if (isPortalLinked) {
         ctx.strokeStyle = "rgba(192, 132, 252, 0.65)";
@@ -1036,8 +1097,20 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       ctx.textBaseline = "middle";
       ctx.fillText(iconGlyph(lm.icon), sx, sy - 15);
 
+      if (lmRating >= 1 && lmRating <= 5) {
+        const stars = "★".repeat(lmRating);
+        ctx.font = "700 9.5px system-ui, sans-serif";
+        const stw = ctx.measureText(stars).width;
+        ctx.fillStyle = "rgba(15, 23, 42, 0.90)";
+        ctx.beginPath();
+        ctx.roundRect(sx - stw / 2 - 4, sy - 41, stw + 8, 12.5, 3.5);
+        ctx.fill();
+        ctx.fillStyle = "#facc15";
+        ctx.fillText(stars, sx, sy - 34.5);
+      }
+
       if (showLabels || isSelected) {
-        const label = lm.title;
+        const label = isLmCompleted ? `${lm.title} ✓` : lm.title;
         ctx.font = `${isSelected ? 700 : 600} 11px Inter, system-ui, sans-serif`;
         const tw = ctx.measureText(label).width;
         const pillW = tw + 12;
@@ -1083,6 +1156,7 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
     cacheEpoch,
     showStructures,
     filteredStructures,
+    structureStates,
     activeStructurePopup,
     showGrid,
     showLabels,
@@ -1385,65 +1459,117 @@ export const MapCanvas: React.FC<MapCanvasProps> = ({
       )}
 
       {/* Floating Structure Click Card */}
-      {activeStructurePopup && (
-        <div
-          className="structure-popup-card"
-          style={{
-            left: Math.max(
-              12,
-              Math.min(activeStructurePopup.screenX - 115, viewport.width - 245),
-            ),
-            top: Math.max(
-              58,
-              Math.min(activeStructurePopup.screenY + 16, viewport.height - 155),
-            ),
-          }}
-        >
-          <div className="sp-header">
-            <span>
-              {getStructureMeta(activeStructurePopup.structure.category).glyph}{" "}
-              <strong>{activeStructurePopup.structure.label}</strong>
-            </span>
-            <button
-              type="button"
-              className="sp-close"
-              onClick={() => setActiveStructurePopup(null)}
-            >
-              ×
-            </button>
+      {activeStructurePopup && (() => {
+        const st = activeStructurePopup.structure;
+        const stKey = `${dimension.id}|${st.id}`;
+        const curState = structureStates[stKey];
+        const isCompleted = Boolean(curState?.completed);
+        const curRating = curState?.rating ?? 0;
+
+        return (
+          <div
+            className="structure-popup-card"
+            style={{
+              left: Math.max(
+                12,
+                Math.min(activeStructurePopup.screenX - 122, viewport.width - 260),
+              ),
+              top: Math.max(
+                58,
+                Math.min(activeStructurePopup.screenY + 16, viewport.height - 215),
+              ),
+            }}
+          >
+            <div className="sp-header">
+              <span>
+                {getStructureMeta(st.category).glyph}{" "}
+                <strong>{st.label}</strong>
+              </span>
+              <button
+                type="button"
+                className="sp-close"
+                onClick={() => setActiveStructurePopup(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="sp-coords">
+              X {st.x}, Y {st.y}, Z {st.z}
+            </div>
+            <div className="sp-id">{st.structureId}</div>
+
+            <label className="sp-completed-toggle">
+              <input
+                type="checkbox"
+                checked={isCompleted}
+                onChange={(e) =>
+                  onUpdateStructureState(stKey, {
+                    completed: e.target.checked,
+                  })
+                }
+              />
+              <span>Completed</span>
+            </label>
+
+            {st.category === "village" && (
+              <div className="village-rating-row sp-rating-row">
+                <span className="vr-label">Rating:</span>
+                <div
+                  className="star-rating-group"
+                  role="group"
+                  aria-label="Village 5-star rating"
+                >
+                  {[1, 2, 3, 4, 5].map((starVal) => {
+                    const active = curRating >= starVal;
+                    return (
+                      <button
+                        key={starVal}
+                        type="button"
+                        className={`rating-star-btn ${active ? "filled" : ""}`}
+                        title={`Rate ${starVal} star${starVal > 1 ? "s" : ""} (click again to clear)`}
+                        onClick={() =>
+                          onUpdateStructureState(stKey, {
+                            rating: curRating === starVal ? null : starVal,
+                          })
+                        }
+                      >
+                        ★
+                      </button>
+                    );
+                  })}
+                  {curRating > 0 && (
+                    <span className="rating-num">{curRating}/5</span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="sp-actions">
+              <button
+                type="button"
+                className="btn-xs"
+                onClick={() => {
+                  const cmd = `/tp @s ${st.x} ${st.y} ${st.z}`;
+                  void navigator.clipboard?.writeText(cmd);
+                  onToast(`Copied: ${cmd}`);
+                }}
+              >
+                📋 Copy /tp
+              </button>
+              <button
+                type="button"
+                className="btn-xs primary"
+                onClick={() => {
+                  onPromoteStructureToLandmark(st);
+                  setActiveStructurePopup(null);
+                }}
+              >
+                📍 Save as Pin
+              </button>
+            </div>
           </div>
-          <div className="sp-coords">
-            X {activeStructurePopup.structure.x}, Y{" "}
-            {activeStructurePopup.structure.y}, Z{" "}
-            {activeStructurePopup.structure.z}
-          </div>
-          <div className="sp-id">{activeStructurePopup.structure.structureId}</div>
-          <div className="sp-actions">
-            <button
-              type="button"
-              className="btn-xs"
-              onClick={() => {
-                const s = activeStructurePopup.structure;
-                const cmd = `/tp @s ${s.x} ${s.y} ${s.z}`;
-                void navigator.clipboard?.writeText(cmd);
-                onToast(`Copied: ${cmd}`);
-              }}
-            >
-              📋 Copy /tp
-            </button>
-            <button
-              type="button"
-              className="btn-xs primary"
-              onClick={() => {
-                onPromoteStructureToLandmark(activeStructurePopup.structure);
-                setActiveStructurePopup(null);
-              }}
-            >
-              📍 Save as Pin
-            </button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Floating Banner while Drawing Routes / Regions */}
       {(toolMode === "route" || toolMode === "region") && (

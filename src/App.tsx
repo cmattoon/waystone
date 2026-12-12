@@ -25,10 +25,13 @@ import type {
   OpenWorldResponse,
   PlayerPosition,
   RenderSettings,
+  StructureUserState,
   ToolMode,
   WorldAtlasData,
   WorldSummary,
 } from "./types";
+
+const emptyStructureStates: Record<string, StructureUserState> = {};
 
 export const App: React.FC = () => {
   const [world, setWorld] = useState<WorldSummary | null>(null);
@@ -399,35 +402,68 @@ export const App: React.FC = () => {
     [activeDimension, mutateAtlas, showToast],
   );
 
+  const handleUpdateStructureState = useCallback(
+    (structureKey: string, patch: Partial<StructureUserState>) => {
+      mutateAtlas((prev) => {
+        const prevMap = prev.structureStates ?? {};
+        const existing = prevMap[structureKey] ?? {
+          completed: false,
+          rating: null,
+        };
+        const updated: StructureUserState = {
+          ...existing,
+          ...patch,
+        };
+        const nextMap = { ...prevMap };
+        if (!updated.completed && !updated.rating) {
+          delete nextMap[structureKey];
+        } else {
+          nextMap[structureKey] = updated;
+        }
+        return {
+          ...prev,
+          structureStates: nextMap,
+        };
+      });
+    },
+    [mutateAtlas],
+  );
+
   const handlePromoteStructureToLandmark = useCallback(
     (st: DetectedStructure) => {
       if (!activeDimension) return;
       const meta = getStructureMeta(st.category);
       const now = new Date().toISOString();
-      const newLm: Landmark = {
-        id: makeId("lm"),
-        title: st.label,
-        dimension: activeDimension.id,
-        x: st.x,
-        y: st.y,
-        z: st.z,
-        icon: meta.landmarkIcon,
-        color: meta.color,
-        category: st.category === "village" ? "Village" : "Danger / Loot",
-        tags: [st.category],
-        notes: `Discovered structure: \`${st.structureId}\` at \`${st.x}, ${st.y}, ${st.z}\`.`,
-        visible: true,
-        pinned: false,
-        linkedLandmarkId: null,
-        createdAt: now,
-        updatedAt: now,
-      };
-      mutateAtlas((prev) => ({
-        ...prev,
-        landmarks: [newLm, ...prev.landmarks],
-      }));
-      setSelectedShapeId(null);
-      setSelectedLandmarkId(newLm.id);
+      const stKey = `${activeDimension.id}|${st.id}`;
+      mutateAtlas((prev) => {
+        const stState = prev.structureStates?.[stKey];
+        const newLm: Landmark = {
+          id: makeId("lm"),
+          title: st.label,
+          dimension: activeDimension.id,
+          x: st.x,
+          y: st.y,
+          z: st.z,
+          icon: meta.landmarkIcon,
+          color: meta.color,
+          category: st.category === "village" ? "Village" : "Danger / Loot",
+          tags: [st.category],
+          notes: `Discovered structure: \`${st.structureId}\` at \`${st.x}, ${st.y}, ${st.z}\`.`,
+          visible: true,
+          pinned: false,
+          linkedLandmarkId: null,
+          completed: Boolean(stState?.completed),
+          rating: stState?.rating ?? null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        setSelectedShapeId(null);
+        setSelectedLandmarkId(newLm.id);
+        return {
+          ...prev,
+          landmarks: [newLm, ...prev.landmarks],
+        };
+      });
       showToast(`Saved "${st.label}" to Landmarks!`);
     },
     [activeDimension, mutateAtlas, showToast],
@@ -964,6 +1000,8 @@ export const App: React.FC = () => {
               showStructures={showStructures}
               structures={structures}
               structuresLoading={structuresLoading}
+              structureStates={atlas.structureStates ?? emptyStructureStates}
+              onUpdateStructureState={handleUpdateStructureState}
               enabledStructureCategories={enabledStructureCategories}
               onToggleStructureCategory={handleToggleStructureCategory}
               onSetAllStructureCategories={handleSetAllStructureCategories}

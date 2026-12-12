@@ -256,7 +256,7 @@ const SidebarInner: React.FC<SidebarProps> = ({
                         role="button"
                         tabIndex={0}
                         aria-label={`Select landmark ${lm.title}`}
-                        className={`item-card ${selected ? "selected" : ""} ${!lm.visible ? "dimmed" : ""}`}
+                        className={`item-card ${selected ? "selected" : ""} ${!lm.visible || lm.completed ? "dimmed" : ""}`}
                         onClick={() => onSelectLandmark(lm, true)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
@@ -277,6 +277,11 @@ const SidebarInner: React.FC<SidebarProps> = ({
                               <Star size={11} className="pin-star" fill="currentColor" />
                             )}
                             <span>{lm.title}</span>
+                            {lm.completed && (
+                              <span className="completed-mini-tag" title="Completed">
+                                ✓
+                              </span>
+                            )}
                             {lm.linkedLandmarkId && (
                               <span className="portal-mini-tag" title="Linked Portal">
                                 🌀
@@ -287,6 +292,14 @@ const SidebarInner: React.FC<SidebarProps> = ({
                             <span className="mono-coords">
                               {lm.x}, {lm.y}, {lm.z}
                             </span>
+                            {(lm.rating ?? 0) > 0 && (
+                              <span
+                                className="sidebar-stars"
+                                title={`Rated ${lm.rating}/5 stars`}
+                              >
+                                {"★".repeat(lm.rating!)}
+                              </span>
+                            )}
                             {allDimensions && (
                               <span className="mini-badge">
                                 {shortDimBadge(lm.dimension)}

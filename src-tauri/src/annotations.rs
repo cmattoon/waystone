@@ -1,9 +1,20 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SIDECAR_FILENAME: &str = "waystone-atlas.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureUserState {
+    #[serde(default)]
+    pub completed: bool,
+    /// Optional 1..=5 star rating (e.g., for Villages!)
+    #[serde(default)]
+    pub rating: Option<u8>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,6 +49,10 @@ pub struct Landmark {
     pub pinned: bool,
     /// Optional ID of a paired landmark (e.g., Nether <-> Overworld portal link!)
     pub linked_landmark_id: Option<String>,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub rating: Option<u8>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -70,6 +85,8 @@ pub struct WorldAtlasData {
     pub landmarks: Vec<Landmark>,
     pub shapes: Vec<MapShape>,
     #[serde(default)]
+    pub structure_states: HashMap<String, StructureUserState>,
+    #[serde(default)]
     pub storage_location: Option<String>,
 }
 
@@ -81,6 +98,7 @@ impl WorldAtlasData {
             world_notes: String::new(),
             landmarks: Vec::new(),
             shapes: Vec::new(),
+            structure_states: HashMap::new(),
             storage_location: None,
         }
     }

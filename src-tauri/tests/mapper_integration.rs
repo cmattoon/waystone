@@ -106,11 +106,18 @@ fn test_demo_world_rendering_y_slice_and_nether_cutaway() {
     assert_eq!(cy, 46);
     assert_eq!(cblock, "minecraft:polished_blackstone_bricks");
 
-    // 4. Sidecar persistence & JSON export/import roundtrip
+    // 4. Sidecar persistence & JSON export/import roundtrip (including structureStates & village ratings!)
     let mut atlas = load_world_atlas(dir.path(), &summary.level_name).expect("load sidecar");
     assert_eq!(atlas.landmarks.len(), 6);
     assert_eq!(atlas.shapes.len(), 2);
     atlas.world_notes = "Updated note!".to_string();
+    atlas.structure_states.insert(
+        "minecraft:overworld|minecraft:village_plains:18:72:18".to_string(),
+        minecraft_mapper_lib::annotations::StructureUserState {
+            completed: true,
+            rating: Some(5),
+        },
+    );
     save_world_atlas(dir.path(), atlas.clone()).expect("save sidecar");
 
     let export_file = dir.path().join("exported.json");
@@ -118,6 +125,12 @@ fn test_demo_world_rendering_y_slice_and_nether_cutaway() {
     let reimported = import_atlas_from_file(&export_file).expect("import");
     assert_eq!(reimported.world_notes, "Updated note!");
     assert_eq!(reimported.landmarks.len(), 6);
+    let saved_st = reimported
+        .structure_states
+        .get("minecraft:overworld|minecraft:village_plains:18:72:18")
+        .expect("saved structure state");
+    assert!(saved_st.completed);
+    assert_eq!(saved_st.rating, Some(5));
 }
 
 #[test]

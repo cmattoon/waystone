@@ -131,6 +131,11 @@ export type LandmarkIconId =
   | "tree"
   | "star";
 
+export interface StructureUserState {
+  completed: boolean;
+  rating?: number | null;
+}
+
 export interface Landmark {
   id: string;
   title: string;
@@ -146,6 +151,8 @@ export interface Landmark {
   visible: boolean;
   pinned: boolean;
   linkedLandmarkId?: string | null;
+  completed?: boolean;
+  rating?: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -172,6 +179,7 @@ export interface WorldAtlasData {
   worldNotes: string;
   landmarks: Landmark[];
   shapes: MapShape[];
+  structureStates?: Record<string, StructureUserState>;
   storageLocation?: string | null;
 }
 

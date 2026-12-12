@@ -150,6 +150,58 @@ const DetailInspectorInner: React.FC<DetailInspectorProps> = ({
             </button>
           </div>
 
+          {/* Completed Toggle + Optional 5-Star Village Rating */}
+          <div className="field-section status-rating-box">
+            <label className="check-row completed-check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(landmark.completed)}
+                onChange={(e) =>
+                  onUpdateLandmark({
+                    ...landmark,
+                    completed: e.target.checked,
+                    updatedAt: new Date().toISOString(),
+                  })
+                }
+              />
+              <span>Completed</span>
+            </label>
+
+            {(landmark.icon === "village" ||
+              landmark.category.toLowerCase().includes("village") ||
+              (landmark.rating ?? 0) > 0) && (
+              <div className="village-rating-row">
+                <span className="vr-label">Village Rating:</span>
+                <div className="star-rating-group" role="group" aria-label="Village 5-star rating">
+                  {[1, 2, 3, 4, 5].map((starVal) => {
+                    const active = (landmark.rating ?? 0) >= starVal;
+                    return (
+                      <button
+                        key={starVal}
+                        type="button"
+                        className={`rating-star-btn ${active ? "filled" : ""}`}
+                        title={`Rate ${starVal} star${starVal > 1 ? "s" : ""} (click again to clear)`}
+                        onClick={() =>
+                          onUpdateLandmark({
+                            ...landmark,
+                            rating:
+                              landmark.rating === starVal ? null : starVal,
+                            updatedAt: new Date().toISOString(),
+                          })
+                        }
+                      >
+                        ★
+                      </button>
+                    );
+                  })}
+                  {(landmark.rating ?? 0) > 0 && (
+                    <span className="rating-num">{landmark.rating}/5</span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Coordinates & Dimension */}
           <div className="field-section">
             <label className="field-label">Coordinates &amp; Dimension</label>
